@@ -186,6 +186,23 @@ export class QueryBuilder {
     this.db = db;
   }
 
+  private appendFilters(
+    sql: string,
+    params: (string | number)[],
+    options: { kinds?: string[]; languages?: string[]; kindCol?: string; langCol?: string },
+  ): string {
+    const { kinds, languages, kindCol = 'kind', langCol = 'language' } = options;
+    if (kinds && kinds.length > 0) {
+      sql += ` AND ${kindCol} IN (${kinds.map(() => '?').join(',')})`;
+      params.push(...kinds);
+    }
+    if (languages && languages.length > 0) {
+      sql += ` AND ${langCol} IN (${languages.map(() => '?').join(',')})`;
+      params.push(...languages);
+    }
+    return sql;
+  }
+
   // ===========================================================================
   // Node Operations
   // ===========================================================================
@@ -489,55 +506,41 @@ export class QueryBuilder {
       results = this.searchNodesLike(query, { kinds, languages, limit, offset });
     }
 
-    // Supplement: ensure exact name matches are always candidates.
-    // BM25 can bury short exact-match names (e.g. "getBean") under hundreds of
-    // compound names (e.g. "getBeanDescriptor") in large codebases,
-    // pushing them past the FTS fetch limit before post-hoc scoring can help.
-    // Use the max BM25 score as the base so the nameMatchBonus (exact=30 vs
-    // prefix=20) actually differentiates them after rescoring.
-    if (results.length > 0 && query) {
-      const existingIds = new Set(results.map(r => r.node.id));
-      const maxFtsScore = Math.max(...results.map(r => r.score));
-      const terms = query.split(/\s+/).filter(t => t.length >= 2);
-      for (const term of terms) {
-        let sql = 'SELECT * FROM nodes WHERE name = ? COLLATE NOCASE';
-        const params: (string | number)[] = [term];
-        if (kinds && kinds.length > 0) {
-          sql += ` AND kind IN (${kinds.map(() => '?').join(',')})`;
-          params.push(...kinds);
-        }
-        if (languages && languages.length > 0) {
-          sql += ` AND language IN (${languages.map(() => '?').join(',')})`;
-          params.push(...languages);
-        }
-        sql += ' LIMIT 20';
-        const rows = this.db.prepare(sql).all(...params) as NodeRow[];
-        for (const row of rows) {
-          if (!existingIds.has(row.id)) {
-            results.push({ node: rowToNode(row), score: maxFtsScore });
-            existingIds.add(row.id);
-          }
+    this.supplementExactMatches(results, query, { kinds, languages });
+    return this.rescoreResults(results, query, limit);
+  }
+
+  private supplementExactMatches(results: SearchResult[], query: string, options: { kinds?: NodeKind[]; languages?: Language[] }): void {
+    if (results.length === 0 || !query) return;
+    const existingIds = new Set(results.map(r => r.node.id));
+    const maxFtsScore = Math.max(...results.map(r => r.score));
+    const terms = query.split(/\s+/).filter(t => t.length >= 2);
+    for (const term of terms) {
+      const params: (string | number)[] = [term];
+      let sql = this.appendFilters('SELECT * FROM nodes WHERE name = ? COLLATE NOCASE', params, options);
+      sql += ' LIMIT 20';
+      const rows = this.db.prepare(sql).all(...params) as NodeRow[];
+      for (const row of rows) {
+        if (!existingIds.has(row.id)) {
+          results.push({ node: rowToNode(row), score: maxFtsScore });
+          existingIds.add(row.id);
         }
       }
     }
+  }
 
-    // Apply multi-signal scoring
-    if (results.length > 0 && query) {
-      results = results.map(r => ({
-        ...r,
-        score: r.score
-          + kindBonus(r.node.kind)
-          + scorePathRelevance(r.node.filePath, query)
-          + nameMatchBonus(r.node.name, query),
-      }));
-      results.sort((a, b) => b.score - a.score);
-      // Trim to requested limit after rescoring
-      if (results.length > limit) {
-        results = results.slice(0, limit);
-      }
-    }
-
-    return results;
+  private rescoreResults(results: SearchResult[], query: string, limit: number): SearchResult[] {
+    if (results.length === 0 || !query) return results;
+    let scored = results.map(r => ({
+      ...r,
+      score: r.score
+        + kindBonus(r.node.kind)
+        + scorePathRelevance(r.node.filePath, query)
+        + nameMatchBonus(r.node.name, query),
+    }));
+    scored.sort((a, b) => b.score - a.score);
+    if (scored.length > limit) scored = scored.slice(0, limit);
+    return scored;
   }
 
   /**
@@ -568,24 +571,13 @@ export class QueryBuilder {
     // nameMatchBonus) can promote results that BM25 alone undervalues.
     const ftsLimit = Math.max(limit * 5, 100);
 
-    let sql = `
+    const params: (string | number)[] = [ftsQuery];
+    let sql = this.appendFilters(`
       SELECT nodes.*, bm25(nodes_fts, 0, 20, 5, 1, 2) as score
       FROM nodes_fts
       JOIN nodes ON nodes_fts.id = nodes.id
       WHERE nodes_fts MATCH ?
-    `;
-
-    const params: (string | number)[] = [ftsQuery];
-
-    if (kinds && kinds.length > 0) {
-      sql += ` AND nodes.kind IN (${kinds.map(() => '?').join(',')})`;
-      params.push(...kinds);
-    }
-
-    if (languages && languages.length > 0) {
-      sql += ` AND nodes.language IN (${languages.map(() => '?').join(',')})`;
-      params.push(...languages);
-    }
+    `, params, { kinds, languages, kindCol: 'nodes.kind', langCol: 'nodes.language' });
 
     sql += ' ORDER BY score LIMIT ? OFFSET ?';
     params.push(ftsLimit, offset);
@@ -609,23 +601,6 @@ export class QueryBuilder {
   private searchNodesLike(query: string, options: SearchOptions): SearchResult[] {
     const { kinds, languages, limit = 100, offset = 0 } = options;
 
-    let sql = `
-      SELECT nodes.*,
-        CASE
-          WHEN name = ? THEN 1.0
-          WHEN name LIKE ? THEN 0.9
-          WHEN name LIKE ? THEN 0.8
-          WHEN qualified_name LIKE ? THEN 0.7
-          ELSE 0.5
-        END as score
-      FROM nodes
-      WHERE (
-        name LIKE ? OR
-        qualified_name LIKE ? OR
-        name LIKE ?
-      )
-    `;
-
     // Pattern variants for better matching
     const exactMatch = query;
     const startsWith = `${query}%`;
@@ -641,15 +616,22 @@ export class QueryBuilder {
       startsWith,     // WHERE: name starts with
     ];
 
-    if (kinds && kinds.length > 0) {
-      sql += ` AND kind IN (${kinds.map(() => '?').join(',')})`;
-      params.push(...kinds);
-    }
-
-    if (languages && languages.length > 0) {
-      sql += ` AND language IN (${languages.map(() => '?').join(',')})`;
-      params.push(...languages);
-    }
+    let sql = this.appendFilters(`
+      SELECT nodes.*,
+        CASE
+          WHEN name = ? THEN 1.0
+          WHEN name LIKE ? THEN 0.9
+          WHEN name LIKE ? THEN 0.8
+          WHEN qualified_name LIKE ? THEN 0.7
+          ELSE 0.5
+        END as score
+      FROM nodes
+      WHERE (
+        name LIKE ? OR
+        qualified_name LIKE ? OR
+        name LIKE ?
+      )
+    `, params, { kinds, languages });
 
     sql += ' ORDER BY score DESC, length(name) ASC LIMIT ? OFFSET ?';
     params.push(limit, offset);
@@ -684,12 +666,8 @@ export class QueryBuilder {
     // Pass 1: Find files containing each queried name, identify distinctive names
     const nameToFiles = new Map<string, Set<string>>();
     for (const name of names) {
-      let sql = 'SELECT DISTINCT file_path FROM nodes WHERE name COLLATE NOCASE = ?';
       const params: (string | number)[] = [name];
-      if (kinds && kinds.length > 0) {
-        sql += ` AND kind IN (${kinds.map(() => '?').join(',')})`;
-        params.push(...kinds);
-      }
+      let sql = this.appendFilters('SELECT DISTINCT file_path FROM nodes WHERE name COLLATE NOCASE = ?', params, { kinds });
       sql += ' LIMIT 100';
       const rows = this.db.prepare(sql).all(...params) as { file_path: string }[];
       nameToFiles.set(name.toLowerCase(), new Set(rows.map(r => r.file_path)));
@@ -709,22 +687,12 @@ export class QueryBuilder {
     const seenIds = new Set<string>();
 
     for (const name of names) {
-      let sql = `
+      const params: (string | number)[] = [name];
+      let sql = this.appendFilters(`
         SELECT nodes.*, 1.0 as score
         FROM nodes
         WHERE name COLLATE NOCASE = ?
-      `;
-      const params: (string | number)[] = [name];
-
-      if (kinds && kinds.length > 0) {
-        sql += ` AND kind IN (${kinds.map(() => '?').join(',')})`;
-        params.push(...kinds);
-      }
-
-      if (languages && languages.length > 0) {
-        sql += ` AND language IN (${languages.map(() => '?').join(',')})`;
-        params.push(...languages);
-      }
+      `, params, { kinds, languages });
 
       // Fetch enough to find co-located results among common names
       sql += ' LIMIT ?';
@@ -766,28 +734,20 @@ export class QueryBuilder {
   ): SearchResult[] {
     const { kinds, languages, limit = 30, excludePrefix } = options;
 
-    let sql = `
+    const params: (string | number)[] = [`%${substring}%`];
+    let baseSql = `
       SELECT nodes.*, 1.0 as score
       FROM nodes
       WHERE name LIKE ?
     `;
-    const params: (string | number)[] = [`%${substring}%`];
 
     // Exclude prefix matches (handled by FTS-based prefix search in Step 2b)
     if (excludePrefix) {
-      sql += ` AND name NOT LIKE ?`;
+      baseSql += ` AND name NOT LIKE ?`;
       params.push(`${substring}%`);
     }
 
-    if (kinds && kinds.length > 0) {
-      sql += ` AND kind IN (${kinds.map(() => '?').join(',')})`;
-      params.push(...kinds);
-    }
-
-    if (languages && languages.length > 0) {
-      sql += ` AND language IN (${languages.map(() => '?').join(',')})`;
-      params.push(...languages);
-    }
+    let sql = this.appendFilters(baseSql, params, { kinds, languages });
 
     sql += ' ORDER BY length(name) ASC LIMIT ?';
     params.push(limit);

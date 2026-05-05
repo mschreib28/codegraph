@@ -959,124 +959,98 @@ export class ExtractionOrchestrator {
     this.queries.upsertFile(fileRecord);
   }
 
+  private readAndHash(filePath: string): { content: string; hash: string } | null {
+    const fullPath = path.join(this.rootDir, filePath);
+    try {
+      const content = fs.readFileSync(fullPath, 'utf-8');
+      return { content, hash: hashContent(content) };
+    } catch (error) {
+      logDebug('Skipping unreadable file', { filePath, error: String(error) });
+      return null;
+    }
+  }
+
+  private detectFileChanges(opts?: { deleteRemoved?: boolean }): {
+    toIndex: string[];
+    toRemove: string[];
+    added: number;
+    modified: number;
+    removed: number;
+    checked: number;
+  } {
+    const toIndex: string[] = [];
+    const toRemove: string[] = [];
+    let added = 0, modified = 0, removed = 0, checked = 0;
+
+    const gitChanges = getGitChangedFiles(this.rootDir, this.config);
+
+    if (gitChanges) {
+      checked = gitChanges.modified.length + gitChanges.added.length + gitChanges.deleted.length;
+
+      for (const filePath of gitChanges.deleted) {
+        const tracked = this.queries.getFileByPath(filePath);
+        if (tracked) {
+          toRemove.push(filePath);
+          if (opts?.deleteRemoved) this.queries.deleteFile(filePath);
+          removed++;
+        }
+      }
+
+      for (const filePath of gitChanges.modified) {
+        const file = this.readAndHash(filePath);
+        if (!file) continue;
+        const tracked = this.queries.getFileByPath(filePath);
+        if (!tracked) { toIndex.push(filePath); added++; }
+        else if (tracked.contentHash !== file.hash) { toIndex.push(filePath); modified++; }
+      }
+
+      for (const filePath of gitChanges.added) {
+        toIndex.push(filePath);
+        added++;
+      }
+    } else {
+      const currentFiles = new Set(scanDirectory(this.rootDir, this.config));
+      checked = currentFiles.size;
+      const trackedFiles = this.queries.getAllFiles();
+      const trackedMap = new Map<string, FileRecord>();
+      for (const f of trackedFiles) trackedMap.set(f.path, f);
+
+      for (const tracked of trackedFiles) {
+        if (!currentFiles.has(tracked.path)) {
+          toRemove.push(tracked.path);
+          if (opts?.deleteRemoved) this.queries.deleteFile(tracked.path);
+          removed++;
+        }
+      }
+
+      for (const filePath of currentFiles) {
+        const file = this.readAndHash(filePath);
+        if (!file) continue;
+        const tracked = trackedMap.get(filePath);
+        if (!tracked) { toIndex.push(filePath); added++; }
+        else if (tracked.contentHash !== file.hash) { toIndex.push(filePath); modified++; }
+      }
+    }
+
+    return { toIndex, toRemove, added, modified, removed, checked };
+  }
+
   /**
    * Sync with current file state.
    * Uses git status as a fast path when available, falling back to full scan.
    */
   async sync(onProgress?: (progress: IndexProgress) => void): Promise<SyncResult> {
-    await initGrammars(); // Initialize WASM runtime (grammars loaded lazily below)
+    await initGrammars();
     const startTime = Date.now();
-    let filesChecked = 0;
-    let filesAdded = 0;
-    let filesModified = 0;
-    let filesRemoved = 0;
     let nodesUpdated = 0;
-    const changedFilePaths: string[] = [];
 
-    onProgress?.({
-      phase: 'scanning',
-      current: 0,
-      total: 0,
-    });
+    onProgress?.({ phase: 'scanning', current: 0, total: 0 });
 
-    const filesToIndex: string[] = [];
-    const gitChanges = getGitChangedFiles(this.rootDir, this.config);
-
-    if (gitChanges) {
-      // === Git fast path ===
-      // Only inspect the files git reports as changed instead of scanning everything.
-      filesChecked = gitChanges.modified.length + gitChanges.added.length + gitChanges.deleted.length;
-
-      // Handle deleted files
-      for (const filePath of gitChanges.deleted) {
-        const tracked = this.queries.getFileByPath(filePath);
-        if (tracked) {
-          this.queries.deleteFile(filePath);
-          filesRemoved++;
-        }
-      }
-
-      // Handle modified files — read + hash only these files
-      for (const filePath of gitChanges.modified) {
-        const fullPath = path.join(this.rootDir, filePath);
-        let content: string;
-        try {
-          content = fs.readFileSync(fullPath, 'utf-8');
-        } catch (error) {
-          logDebug('Skipping unreadable file during sync', { filePath, error: String(error) });
-          continue;
-        }
-
-        const contentHash = hashContent(content);
-        const tracked = this.queries.getFileByPath(filePath);
-
-        if (!tracked) {
-          filesToIndex.push(filePath);
-          changedFilePaths.push(filePath);
-          filesAdded++;
-        } else if (tracked.contentHash !== contentHash) {
-          filesToIndex.push(filePath);
-          changedFilePaths.push(filePath);
-          filesModified++;
-        }
-      }
-
-      // Handle added (untracked) files
-      for (const filePath of gitChanges.added) {
-        filesToIndex.push(filePath);
-        changedFilePaths.push(filePath);
-        filesAdded++;
-      }
-    } else {
-      // === Fallback: full scan (non-git project or git failure) ===
-      const currentFiles = new Set(scanDirectory(this.rootDir, this.config));
-      filesChecked = currentFiles.size;
-
-      // Build Map for O(1) lookups instead of .find() per file
-      const trackedFiles = this.queries.getAllFiles();
-      const trackedMap = new Map<string, FileRecord>();
-      for (const f of trackedFiles) {
-        trackedMap.set(f.path, f);
-      }
-
-      // Find files to remove (in DB but not on disk)
-      for (const tracked of trackedFiles) {
-        if (!currentFiles.has(tracked.path)) {
-          this.queries.deleteFile(tracked.path);
-          filesRemoved++;
-        }
-      }
-
-      // Find files to add or update
-      for (const filePath of currentFiles) {
-        const fullPath = path.join(this.rootDir, filePath);
-        let content: string;
-        try {
-          content = fs.readFileSync(fullPath, 'utf-8');
-        } catch (error) {
-          logDebug('Skipping unreadable file during sync', { filePath, error: String(error) });
-          continue;
-        }
-
-        const contentHash = hashContent(content);
-        const tracked = trackedMap.get(filePath);
-
-        if (!tracked) {
-          filesToIndex.push(filePath);
-          changedFilePaths.push(filePath);
-          filesAdded++;
-        } else if (tracked.contentHash !== contentHash) {
-          filesToIndex.push(filePath);
-          changedFilePaths.push(filePath);
-          filesModified++;
-        }
-      }
-    }
+    const changes = this.detectFileChanges({ deleteRemoved: true });
 
     // Load only grammars needed for changed files
-    if (filesToIndex.length > 0) {
-      const neededLanguages = [...new Set(filesToIndex.map((f) => detectLanguage(f)))];
-      // .h files default to 'c' but may be C++ — ensure cpp grammar is loaded
+    if (changes.toIndex.length > 0) {
+      const neededLanguages = [...new Set(changes.toIndex.map((f) => detectLanguage(f)))];
       if (neededLanguages.includes('c') && !neededLanguages.includes('cpp')) {
         neededLanguages.push('cpp');
       }
@@ -1084,28 +1058,22 @@ export class ExtractionOrchestrator {
     }
 
     // Index changed files
-    const total = filesToIndex.length;
-    for (let i = 0; i < filesToIndex.length; i++) {
-      const filePath = filesToIndex[i]!;
-      onProgress?.({
-        phase: 'parsing',
-        current: i + 1,
-        total,
-        currentFile: filePath,
-      });
-
+    const total = changes.toIndex.length;
+    for (let i = 0; i < changes.toIndex.length; i++) {
+      const filePath = changes.toIndex[i]!;
+      onProgress?.({ phase: 'parsing', current: i + 1, total, currentFile: filePath });
       const result = await this.indexFile(filePath);
       nodesUpdated += result.nodes.length;
     }
 
     return {
-      filesChecked,
-      filesAdded,
-      filesModified,
-      filesRemoved,
+      filesChecked: changes.checked,
+      filesAdded: changes.added,
+      filesModified: changes.modified,
+      filesRemoved: changes.removed,
       nodesUpdated,
       durationMs: Date.now() - startTime,
-      changedFilePaths: changedFilePaths.length > 0 ? changedFilePaths : undefined,
+      changedFilePaths: changes.toIndex.length > 0 ? changes.toIndex : undefined,
     };
   }
 
@@ -1114,94 +1082,31 @@ export class ExtractionOrchestrator {
    * Uses git status as a fast path when available, falling back to full scan.
    */
   getChangedFiles(): { added: string[]; modified: string[]; removed: string[] } {
-    const gitChanges = getGitChangedFiles(this.rootDir, this.config);
-
-    if (gitChanges) {
-      // === Git fast path ===
-      const added: string[] = [];
-      const modified: string[] = [];
-      const removed: string[] = [];
-
-      // Deleted files — only report if tracked in DB
-      for (const filePath of gitChanges.deleted) {
-        const tracked = this.queries.getFileByPath(filePath);
-        if (tracked) {
-          removed.push(filePath);
-        }
-      }
-
-      // Modified files — read + hash only these, compare with DB
-      for (const filePath of gitChanges.modified) {
-        const fullPath = path.join(this.rootDir, filePath);
-        let content: string;
-        try {
-          content = fs.readFileSync(fullPath, 'utf-8');
-        } catch (error) {
-          logDebug('Skipping unreadable file while detecting changes', { filePath, error: String(error) });
-          continue;
-        }
-
-        const contentHash = hashContent(content);
-        const tracked = this.queries.getFileByPath(filePath);
-
-        if (!tracked) {
-          added.push(filePath);
-        } else if (tracked.contentHash !== contentHash) {
-          modified.push(filePath);
-        }
-      }
-
-      // Added (untracked) files
-      for (const filePath of gitChanges.added) {
-        added.push(filePath);
-      }
-
-      return { added, modified, removed };
-    }
-
-    // === Fallback: full scan (non-git project or git failure) ===
-    const currentFiles = new Set(scanDirectory(this.rootDir, this.config));
-    const trackedFiles = this.queries.getAllFiles();
-
-    // Build Map for O(1) lookups
-    const trackedMap = new Map<string, FileRecord>();
-    for (const f of trackedFiles) {
-      trackedMap.set(f.path, f);
-    }
-
+    const changes = this.detectFileChanges();
+    // Classify toIndex into added vs modified
     const added: string[] = [];
     const modified: string[] = [];
-    const removed: string[] = [];
 
-    // Find removed files
-    for (const tracked of trackedFiles) {
-      if (!currentFiles.has(tracked.path)) {
-        removed.push(tracked.path);
+    const gitChanges = getGitChangedFiles(this.rootDir, this.config);
+    if (gitChanges) {
+      const addedSet = new Set(gitChanges.added);
+      for (const fp of changes.toIndex) {
+        if (addedSet.has(fp)) added.push(fp);
+        else {
+          const tracked = this.queries.getFileByPath(fp);
+          if (!tracked) added.push(fp);
+          else modified.push(fp);
+        }
+      }
+    } else {
+      for (const fp of changes.toIndex) {
+        const tracked = this.queries.getFileByPath(fp);
+        if (!tracked) added.push(fp);
+        else modified.push(fp);
       }
     }
 
-    // Find added and modified files
-    for (const filePath of currentFiles) {
-      const fullPath = path.join(this.rootDir, filePath);
-      let content: string;
-      try {
-        content = fs.readFileSync(fullPath, 'utf-8');
-      } catch (error) {
-        logDebug('Skipping unreadable file while detecting changes', { filePath, error: String(error) });
-        continue;
-      }
-
-      const contentHash = hashContent(content);
-      const tracked = trackedMap.get(filePath);
-
-      if (!tracked) {
-        added.push(filePath);
-      } else if (tracked.contentHash !== contentHash) {
-        modified.push(filePath);
-      }
-    }
-
-    return { added, modified, removed };
+    return { added, modified, removed: changes.toRemove };
   }
 }
 

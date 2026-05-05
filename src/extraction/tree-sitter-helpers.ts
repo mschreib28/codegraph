@@ -44,6 +44,34 @@ export function getChildByField(node: SyntaxNode, fieldName: string): SyntaxNode
 }
 
 /**
+ * Find first child (named or unnamed) matching a node type.
+ * Replaces the common `for (let i = 0; i < node.childCount; i++)` + type check pattern.
+ */
+export function findChildByType(node: SyntaxNode, type: string): SyntaxNode | null {
+  for (let i = 0; i < node.childCount; i++) {
+    const child = node.child(i);
+    if (child && child.type === type) return child;
+  }
+  return null;
+}
+
+/**
+ * Check whether any child (named or unnamed) matches a node type.
+ */
+export function hasChildOfType(node: SyntaxNode, type: string): boolean {
+  return findChildByType(node, type) !== null;
+}
+
+/**
+ * Find the text of a `modifiers` or `modifier` child node.
+ * Many languages store visibility/async/static keywords inside a modifiers wrapper.
+ */
+export function getModifierText(node: SyntaxNode): string | undefined {
+  const mod = findChildByType(node, 'modifiers') ?? findChildByType(node, 'modifier');
+  return mod?.text;
+}
+
+/**
  * Get the docstring/comment preceding a node
  */
 export function getPrecedingDocstring(node: SyntaxNode, source: string): string | undefined {
