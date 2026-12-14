@@ -254,14 +254,14 @@ describe('complexity_metrics schema', () => {
     let exists = raw
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='complexity_metrics'")
       .get();
-    expect(exists).toBeUndefined();
+    expect(exists ?? undefined).toBeUndefined();
 
     runMigrations(raw, 3);
 
     exists = raw
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='complexity_metrics'")
       .get();
-    expect(exists).toBeDefined();
+    expect(exists ?? undefined).toBeDefined();
 
     const versionRow = raw
       .prepare('SELECT MAX(version) as v FROM schema_versions')
@@ -432,6 +432,9 @@ describe('buildComplexityReport projection', () => {
   });
 
   it('aggregates metrics into per-file entries with correct risk classification', () => {
+    // WASM SQLite can't share the file lock with a second connection, so
+    // release CodeGraph's handle while seeding and reopen afterwards.
+    cg.close();
     const dbPath = getDatabasePath(dir);
     const raw = DatabaseConnection.open(dbPath);
     const q = new QueryBuilder(raw.getDb());
@@ -449,6 +452,7 @@ describe('buildComplexityReport projection', () => {
       { filePath: 'src/hot.ts', symbolName: null, startLine: null, language: 'typescript', tool: 'madge', metric: 'is_circular', value: 1, computedAt: now },
     ]);
     raw.close();
+    cg = CodeGraph.openSync(dir);
 
     const report = buildComplexityReport(cg);
     expect(report.files.length).toBe(2);
@@ -603,6 +607,8 @@ describe('UI server complexity endpoint path validation (Fix 4)', () => {
     cg = CodeGraph.initSync(dir);
 
     // Seed a complexity row for a valid relative path so the 200 case has data.
+    // Close CodeGraph first: WASM SQLite can't share the lock with a second connection.
+    cg.close();
     const dbPath = getDatabasePath(dir);
     const raw = DatabaseConnection.open(dbPath);
     const q = new QueryBuilder(raw.getDb());
@@ -614,6 +620,7 @@ describe('UI server complexity endpoint path validation (Fix 4)', () => {
       },
     ]);
     raw.close();
+    cg = CodeGraph.openSync(dir);
 
     const { startUiServer } = await import('../src/server');
     handle = await startUiServer(cg, { port: 0, host: '127.0.0.1' });
