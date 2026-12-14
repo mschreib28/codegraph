@@ -45,7 +45,7 @@ export function buildNode25BlockBanner(nodeVersion: string): string {
  * *warns* on install (unless the user set `engine-strict`), so the CLI bootstrap
  * also hard-blocks here to actually enforce the floor.
  */
-export const MIN_NODE_MAJOR = 20;
+export const MIN_NODE_MAJOR = 22;
 
 /**
  * Build the bordered banner shown when CodeGraph detects a Node.js major below

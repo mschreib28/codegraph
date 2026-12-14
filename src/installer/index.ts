@@ -121,11 +121,11 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
       try {
         // Generous bound (slow networks / cold npm cache) — but bounded, so a
         // wedged npm can't hang the interactive installer forever (#1139).
-        execSync('npm install -g @colbymchenry/codegraph', { stdio: 'pipe', windowsHide: true, timeout: 120_000 });
+        execSync('npm install -g @mschreib28/codegraph', { stdio: 'pipe', windowsHide: true, timeout: 120_000 });
         s.stop('Installed codegraph CLI on PATH');
       } catch {
         s.stop('Could not install (permission denied)');
-        clack.log.warn('Try: sudo npm install -g @colbymchenry/codegraph');
+        clack.log.warn('Try: sudo npm install -g @mschreib28/codegraph');
       }
     } else {
       clack.log.info('Skipped CLI install — agents will not be able to launch the MCP server without it');
@@ -185,14 +185,14 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
     autoAllow = false;
   }
 
-  // Step 4½: anonymous usage telemetry — a visible default-on toggle, asked
+  // Step 4½: anonymous usage telemetry — an opt-in toggle (off by default in this fork), asked
   // exactly once. Skipped when an env var (DO_NOT_TRACK / CODEGRAPH_TELEMETRY)
   // already decides, or when a previous run stored a choice — re-runs and
   // upgrades never re-ask.
   if (!useDefaults && getTelemetry().getStatus().decidedBy === 'default' && !getTelemetry().hasStoredChoice()) {
     const share = await clack.confirm({
       message: 'Share anonymous usage stats? (No code, paths, or names — see TELEMETRY.md)',
-      initialValue: true,
+      initialValue: false,
     });
     if (clack.isCancel(share)) {
       // Don't kill the install over the telemetry question — leave it
@@ -594,7 +594,7 @@ export async function runUninstaller(opts: RunUninstallerOptions): Promise<void>
         if (result.npm === 'removed') {
           clack.log.success('Removed the npm global package (npm uninstall -g).');
         } else if (result.npm === 'failed') {
-          clack.log.warn('npm uninstall failed — run `npm uninstall -g @colbymchenry/codegraph` yourself (EACCES usually means it needs sudo).');
+          clack.log.warn('npm uninstall failed — run `npm uninstall -g @mschreib28/codegraph` yourself (EACCES usually means it needs sudo).');
         }
         for (const p of result.leftovers) {
           clack.log.warn(`Could not remove ${tildify(p)} — delete it manually${process.platform === 'win32' ? ' after this window closes' : ''}.`);
@@ -604,7 +604,7 @@ export async function runUninstaller(opts: RunUninstallerOptions): Promise<void>
           clack.log.info('If your PATH still lists a codegraph bin directory, remove that entry from your user PATH.');
         }
       } else {
-        clack.log.info('Kept the CLI. Remove it later with `codegraph uninstall` or `npm uninstall -g @colbymchenry/codegraph`.');
+        clack.log.info('Kept the CLI. Remove it later with `codegraph uninstall` or `npm uninstall -g @mschreib28/codegraph`.');
       }
     }
   }

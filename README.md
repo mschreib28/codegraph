@@ -1,3 +1,8 @@
+> **This is the `@mschreib28/codegraph` fork** of [colbymchenry/codegraph](https://github.com/colbymchenry/codegraph).
+> It tracks upstream and adds complexity analysis (`codegraph complexity` and the `codegraph_complexity` MCP tool).
+> Telemetry is **off** by default. Install with `npm i -g @mschreib28/codegraph` (needs Node.js 22.13–24).
+> The `curl`/`irm` installers and the `@colbymchenry/codegraph` commands below install **upstream**, not this fork.
+
 <div align="center">
 
 # CodeGraph
@@ -17,7 +22,7 @@ Follow [@getcodegraph](https://x.com/getcodegraph) on X for updates.
 
 ### [Documentation & Website →](https://colbymchenry.github.io/codegraph/)
 
-[![npm version](https://img.shields.io/npm/v/@colbymchenry/codegraph.svg)](https://www.npmjs.com/package/@colbymchenry/codegraph)
+[![npm version](https://img.shields.io/npm/v/@mschreib28/codegraph.svg)](https://www.npmjs.com/package/@mschreib28/codegraph)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Self-contained](https://img.shields.io/badge/Node.js-bundled%20%C2%B7%20none%20required-brightgreen.svg)](https://nodejs.org/)
 [![npm provenance](https://img.shields.io/badge/npm-provenance-brightgreen.svg)](#verified-releases)

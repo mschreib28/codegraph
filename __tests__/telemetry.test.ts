@@ -18,6 +18,7 @@ import {
   inContainer,
   isSourceCheckout,
   TELEMETRY_ENDPOINT,
+  DEFAULT_TELEMETRY_ENABLED,
   type ContainerProbes,
 } from '../src/telemetry';
 
@@ -47,6 +48,8 @@ describe('Telemetry', () => {
       installExitHook: false,
       // These pin a release's behaviour, and run from the repository.
       devBuild: false,
+      // Upstream's default-on behaviour; the fork's default-off is pinned below.
+      defaultEnabled: true,
       ...overrides,
     });
 
@@ -65,6 +68,14 @@ describe('Telemetry', () => {
     it('defaults to enabled when nothing decides otherwise', () => {
       const t = make();
       expect(t.getStatus()).toMatchObject({ enabled: true, decidedBy: 'default', machineId: null });
+    });
+
+    it('this fork defaults to disabled when nothing decides otherwise', () => {
+      const t = new Telemetry({
+        dir, env: {}, fetchImpl: mockFetch(calls), stderr: () => {}, installExitHook: false, devBuild: false,
+      });
+      expect(DEFAULT_TELEMETRY_ENABLED).toBe(false);
+      expect(t.getStatus()).toMatchObject({ enabled: false, decidedBy: 'default' });
     });
 
     it('DO_NOT_TRACK beats everything, including a forced-on env and config', () => {
@@ -143,7 +154,7 @@ describe('Telemetry', () => {
     });
 
     it('is what this repository is, without being told', () => {
-      const t = new Telemetry({ dir, env: {}, fetchImpl: mockFetch(calls), stderr: () => {}, installExitHook: false });
+      const t = new Telemetry({ dir, env: {}, fetchImpl: mockFetch(calls), stderr: () => {}, installExitHook: false, defaultEnabled: true });
       expect(t.getStatus()).toMatchObject({ enabled: false, decidedBy: 'dev-build' });
     });
 

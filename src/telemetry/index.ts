@@ -29,6 +29,9 @@ import * as os from 'os';
 /** Loaded on use, not at the top: every CLI command loads this file (see mcp/daemon-paths.ts). */
 const randomUUID = (): string => (require('crypto') as typeof import('crypto')).randomUUID();
 
+/** Fork default: off. Upstream ships `true`. */
+export const DEFAULT_TELEMETRY_ENABLED = false;
+
 export const TELEMETRY_ENDPOINT = 'https://telemetry.getcodegraph.com/v1/events';
 export const TELEMETRY_DOCS = 'https://github.com/colbymchenry/codegraph/blob/main/TELEMETRY.md';
 
@@ -308,6 +311,11 @@ export interface TelemetryOptions {
   installExitHook?: boolean;
   /** Whether this runs in a container. Looked up when first sent (inContainer) if omitted. */
   container?: boolean;
+  /**
+   * Whether telemetry is on when nothing else decides. Defaults to
+   * DEFAULT_TELEMETRY_ENABLED (off in this fork); upstream's tests pass true.
+   */
+  defaultEnabled?: boolean;
 }
 
 // One process-level 'exit' listener for ALL instances (in practice: the
@@ -341,11 +349,13 @@ export class Telemetry {
   private intervalHandle: NodeJS.Timeout | null = null;
   /** Looked up once, on the first status asked for that the environment does not settle. */
   private devBuild: boolean | undefined;
+  private readonly defaultEnabled: boolean;
   /** Looked up once, by the first send: nothing on a command's start-up path reads /proc. */
   private container: boolean | undefined;
 
   constructor(opts: TelemetryOptions = {}) {
     this.devBuild = opts.devBuild;
+    this.defaultEnabled = opts.defaultEnabled ?? DEFAULT_TELEMETRY_ENABLED;
     this.container = opts.container;
     this.dir = opts.dir ?? path.join(os.homedir(), '.codegraph');
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
@@ -367,7 +377,7 @@ export class Telemetry {
   /**
    * Resolution order (first match wins) — keep in sync with TELEMETRY.md:
    * DO_NOT_TRACK=1 > CODEGRAPH_TELEMETRY=0|1 > development build (off) >
-   * stored config > default on.
+   * stored config > default (off in this fork).
    */
   getStatus(): TelemetryStatus {
     const config = this.readConfig();
@@ -396,7 +406,9 @@ export class Telemetry {
       if (!config.enabled) this.clearPending();
       return { enabled: config.enabled, decidedBy: 'config', machineId, configPath: this.configPath };
     }
-    return { enabled: true, decidedBy: 'default', machineId, configPath: this.configPath };
+    // Fork: @mschreib28/codegraph ships telemetry off unless the user opts in
+    // (`codegraph telemetry on`, CODEGRAPH_TELEMETRY=1, or the installer prompt).
+    return { enabled: this.defaultEnabled, decidedBy: 'default', machineId, configPath: this.configPath };
   }
 
   isEnabled(): boolean {

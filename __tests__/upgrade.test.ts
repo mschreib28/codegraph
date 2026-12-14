@@ -684,7 +684,7 @@ describe('runUpgrade picks npm\'s scope and folder from the install, not from cw
 
   it('a local install is upgraded in its own project, and the version npm left there is checked', async () => {
     const project = path.join(tmp, 'app');
-    const manifest = path.join(project, 'node_modules', '@colbymchenry', 'codegraph', 'package.json');
+    const manifest = path.join(project, 'node_modules', ...NPM_PACKAGE.split('/'), 'package.json');
     fs.mkdirSync(path.dirname(manifest), { recursive: true });
     fs.writeFileSync(path.join(project, 'package.json'), '{}\n');
 

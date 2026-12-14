@@ -8,7 +8,7 @@
  *     canonical installer script (single source of truth) so the download /
  *     version-resolution / PATH logic never drifts between first-install and
  *     upgrade.
- *   - **npm** — installed via `npm i -g @colbymchenry/codegraph`, or into a
+ *   - **npm** — installed via `npm i -g @mschreib28/codegraph`, or into a
  *     project. Upgrading shells out to npm (for a project, in that project).
  *     A pnpm, yarn or bun install is named, with that manager's command.
  *   - **npx** — ephemeral; nothing to upgrade (next `npx` fetches latest).
@@ -33,8 +33,10 @@ import { spawnSync } from 'child_process';
 import { ansiColorsEnabled } from '../ui/color';
 import { IMPORT_OWN_ARCHIVE_MODULE, windowsPowerShellEnv } from '../windows-powershell';
 
-export const REPO = 'colbymchenry/codegraph';
-export const NPM_PACKAGE = '@colbymchenry/codegraph';
+// Fork: @mschreib28/codegraph publishes to npm only (no GitHub Release
+// bundles), so the latest version comes from the npm registry first.
+export const REPO = 'mschreib28/codegraph';
+export const NPM_PACKAGE = '@mschreib28/codegraph';
 const RAW_BASE = `https://raw.githubusercontent.com/${REPO}/main`;
 export const INSTALL_SH_URL = `${RAW_BASE}/install.sh`;
 export const INSTALL_PS1_URL = `${RAW_BASE}/install.ps1`;
@@ -118,7 +120,7 @@ export function detectInstallMethod(input: DetectInput): InstallMethod {
   const norm = toPosix(input.filename);
 
   // Path-based checks come FIRST. The npm thin-installer's per-platform
-  // package (@colbymchenry/codegraph-<platform>-<arch>) is itself a complete
+  // package (@mschreib28/codegraph-<platform>-<arch>) is itself a complete
   // bundle — vendored node + bin/ launcher — living inside node_modules, so
   // the layout sniff below would misread every npm install as a standalone
   // bundle. `upgrade` would then curl install.sh into ~/.codegraph: a SECOND
@@ -127,7 +129,7 @@ export function detectInstallMethod(input: DetectInput): InstallMethod {
   // self-inflicted). A path under node_modules is authoritative about HOW the
   // user installed, whatever the artifact inside looks like.
 
-  // npx cache: <…>/_npx/<hash>/node_modules/@colbymchenry/codegraph/…
+  // npx cache: <…>/_npx/<hash>/node_modules/@mschreib28/codegraph/…
   // (checked before npm — the npx cache path also contains /node_modules/).
   if (norm.includes('/_npx/')) {
     return { kind: 'npx' };
@@ -315,13 +317,25 @@ function httpsGet(
 /**
  * Resolve the latest release tag (e.g. `v0.9.9`).
  *
- * Primary: read the redirect `Location` from `github.com/<repo>/releases/latest`
+ * Fork: the npm registry's `latest` dist-tag is checked first, since this
+ * fork publishes there and nowhere else. Then, as upstream: read the redirect `Location` from `github.com/<repo>/releases/latest`
  * — same trick install.sh uses, because the unauthenticated GitHub API is
  * rate-limited to 60 req/h/IP and 403s on shared/cloud hosts (issue #325). The
  * redirect has no such limit. Fall back to the API only if the redirect can't
  * be read.
  */
 export async function resolveLatestVersion(repo = REPO, timeoutMs = 12000): Promise<string> {
+  try {
+    const res = await httpsGet(
+      `https://registry.npmjs.org/${NPM_PACKAGE.replace('/', '%2F')}/latest`,
+      { 'User-Agent': 'codegraph-upgrade', Accept: 'application/json' },
+      timeoutMs
+    );
+    const version = JSON.parse(res.body)?.version;
+    if (typeof version === 'string' && version) return normalizeVersion(version);
+  } catch {
+    /* fall through to GitHub */
+  }
   try {
     const res = await httpsGet(
       `https://github.com/${repo}/releases/latest`,
@@ -346,7 +360,7 @@ export async function resolveLatestVersion(repo = REPO, timeoutMs = 12000): Prom
     /* fall through to error */
   }
   throw new Error(
-    'could not resolve the latest version from GitHub. Check your network, or pin a version: `codegraph upgrade <version>`.'
+    'could not resolve the latest version from npm or GitHub. Check your network, or pin a version: `codegraph upgrade <version>`.'
   );
 }
 
