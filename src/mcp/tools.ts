@@ -2067,10 +2067,12 @@ export const tools: ToolDefinition[] = [
   },
   {
     // Not on the default surface (DEFAULT_MCP_TOOLS): enable it with
-    // CODEGRAPH_MCP_TOOLS=explore,complexity. `analyze` writes metrics into
-    // the index (never the workspace), so the read-only contract holds.
+    // CODEGRAPH_MCP_TOOLS=explore,complexity. `analyze` runs only the native
+    // analyzer (no project code; madge is CLI-only via --madge) and writes
+    // only codegraph's own .codegraph/ cache, never the workspace, so the
+    // read-only contract holds.
     name: 'codegraph_complexity',
-    description: 'Cyclomatic complexity per function (all languages) plus fan-in/fan-out/circular for JS/TS. action="get": stored metrics, highest first; "get-file": one file; "analyze": recompute and store.',
+    description: 'Cyclomatic complexity per function (all languages). action="get": stored metrics, highest first; "get-file": one file; "analyze": recompute cyclomatic metrics. JS/TS fan-in/fan-out/circular metrics appear only if the user ran `codegraph complexity --madge`.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -3485,12 +3487,6 @@ export class ToolHandler {
       // thread against the watched default instance, so it is NEVER off-loaded to
       // a worker (whose read connection has no watcher). It also skips the
       // auto-banner wrapper to avoid duplicating its own pending-files section.
-      // codegraph_complexity's `analyze` writes the index, which a worker's
-      // read-only connection can't, so the tool runs here like status.
-      if (toolName === 'codegraph_complexity') {
-        return await this.handleComplexity(args);
-      }
-
       if (toolName === 'codegraph_status') {
         const result = await this.handleStatus(args);
         return this.withIndexVersionNotice(
@@ -3528,7 +3524,12 @@ export class ToolHandler {
       const projectPath = pooled ? args.projectPath ?? this.cg?.getProjectRoot() : undefined;
       const wasDegraded = project.isWatcherDegraded?.();
       let raw: ToolResult;
-      if (pooled && projectPath) {
+      if (toolName === 'codegraph_complexity') {
+        // `analyze` writes the index, which a worker's read-only connection
+        // can't, so this tool stays on the main thread; its result still takes
+        // the notices below like every read tool's.
+        raw = await this.executeReadTool(toolName, dispatchArgs);
+      } else if (pooled && projectPath) {
         const call = { ...dispatchArgs, projectPath };
         // `startNow`: an idle worker or none, never a place in the queue.
         const started = opts.startNow ? this.queryPool!.tryRun(toolName, call) : this.queryPool!.run(toolName, call);

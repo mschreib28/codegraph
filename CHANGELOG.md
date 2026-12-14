@@ -14,8 +14,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### New Features
 
-- New `codegraph complexity` command measures the cyclomatic complexity of every function in TypeScript, JavaScript, Python, Go, Rust, Java, C, C++, C#, PHP, Ruby, Swift, Kotlin, Dart and Pascal, lists the most complex ones, and adds import fan-in, fan-out and circular-dependency metrics for JavaScript and TypeScript when madge is installed; pass a folder to analyze just that part of the project.
-- Complexity metrics are also available to agents through the `codegraph_complexity` MCP tool (turn it on with `CODEGRAPH_MCP_TOOLS=explore,complexity`) and to library users through `analyzeComplexity()`, `getComplexityMetrics()` and `getComplexityForFile()`.
+- New `codegraph complexity` command measures the cyclomatic complexity of every function in TypeScript, JavaScript, Python, Go, Rust, Java, C, C++, C#, PHP, Ruby, Swift, Kotlin, Dart and Pascal, lists the most complex ones, and with `--madge` also runs the project's own madge install to add import fan-in, fan-out and circular-dependency metrics for JavaScript and TypeScript (off by default, since it runs code from the project); pass a folder to analyze just that part of the project.
+- Complexity metrics are also available to agents through the `codegraph_complexity` MCP tool (turn it on with `CODEGRAPH_MCP_TOOLS=explore,complexity`; it never runs madge) and to library users through `analyzeComplexity()`, `getComplexityMetrics()` and `getComplexityForFile()`.
 - An index built by an earlier `@mschreib28/codegraph` release now opens and upgrades without errors.
 
 - Svelte components are now read by the native engine, with the same results as before.

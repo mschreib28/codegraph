@@ -3277,17 +3277,19 @@ const CLI_COMPLEXITY_TOP_SHOWN = 10;
 /**
  * codegraph complexity [path]
  *
- * Cyclomatic complexity per function for every indexed language (native AST),
- * plus fan-in / fan-out / circular for JS/TS when madge is installed. A path
- * inside the project scopes the run to that directory.
+ * Cyclomatic complexity per function for every indexed language (native AST).
+ * `--madge` adds fan-in / fan-out / circular for JS/TS by running the
+ * project's own madge install, so it is opt-in. A path inside the project
+ * scopes the run to that directory.
  */
 program
   .command('complexity [path]')
-  .description('Analyze code complexity (cyclomatic per function for all languages; madge fan-in/fan-out/circular for JS/TS)')
+  .description('Analyze code complexity (cyclomatic per function for all languages; opt-in madge fan-in/fan-out/circular for JS/TS)')
   .option('-l, --language <lang>', 'Restrict to a single language (e.g. python, typescript)')
+  .option('--madge', "Also run the project's own madge install (npx --no-install madge) for JS/TS fan-in, fan-out and circular-dependency metrics")
   .option('-q, --quiet', 'Print only the summary line')
   .option('-j, --json', 'Output a JSON summary')
-  .action(async (pathArg: string | undefined, options: { language?: string; quiet?: boolean; json?: boolean }) => {
+  .action(async (pathArg: string | undefined, options: { language?: string; madge?: boolean; quiet?: boolean; json?: boolean }) => {
     const targetDir = path.resolve(pathArg || process.cwd());
     const projectPath = resolveProjectPath(pathArg);
     // Analysis is scoped to the directory asked for, relative to the project
@@ -3308,6 +3310,7 @@ program
         const summary = await cg.analyzeComplexity({
           language: options.language as never,
           targetPath,
+          madge: options.madge === true,
         });
 
         if (options.json) {
@@ -3332,7 +3335,7 @@ program
             warn(`Skipped ${skip.tool}: ${skip.reason}`);
           }
           if (summary.warnings.length > 0) {
-            warn(`${formatNumber(summary.warnings.length)} file(s) skipped due to errors:`);
+            warn(`${formatNumber(summary.warnings.length)} warning(s); these files or tools were skipped:`);
             const preview = summary.warnings.slice(0, 10);
             for (const w of preview) {
               info(`  [${w.tool}] ${w.filePath}: ${w.reason}`);
@@ -3344,7 +3347,8 @@ program
 
           const inScope = (f: string) => !targetPath || f === targetPath || f.startsWith(targetPath + '/');
           const top = cg.getComplexityMetrics()
-            .filter((r) => r.metric === 'cyclomatic' && inScope(r.filePath))
+            .filter((r) => r.metric === 'cyclomatic' && inScope(r.filePath)
+              && (!options.language || r.language === options.language))
             .sort((a, b) => b.value - a.value)
             .slice(0, CLI_COMPLEXITY_TOP_SHOWN);
           if (top.length > 0) {

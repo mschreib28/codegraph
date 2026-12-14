@@ -281,6 +281,7 @@ CREATE TABLE IF NOT EXISTS complexity_metrics (
     node_id TEXT,                    -- nullable; NULL = file-level metric or unmatched symbol
     symbol_name TEXT,                -- function name, when the metric is per function
     start_line INTEGER,              -- where the symbol starts, when applicable
+    start_column INTEGER,            -- its column (0-based); tells same-line anonymous functions apart
     language TEXT NOT NULL,
     tool TEXT NOT NULL,              -- 'native' | 'madge'
     metric TEXT NOT NULL,            -- 'cyclomatic' | 'maintainability' | 'fan_in' | 'fan_out' | 'is_circular'
@@ -293,10 +294,14 @@ CREATE INDEX IF NOT EXISTS idx_complexity_file ON complexity_metrics(file_path);
 CREATE INDEX IF NOT EXISTS idx_complexity_node ON complexity_metrics(node_id);
 CREATE INDEX IF NOT EXISTS idx_complexity_metric ON complexity_metrics(metric, value);
 CREATE INDEX IF NOT EXISTS idx_complexity_tool ON complexity_metrics(tool);
--- Dedup key: one row per (file, tool, metric, symbol). COALESCE folds the
--- nullable symbol_name/start_line so file-level metrics dedup too.
-CREATE UNIQUE INDEX IF NOT EXISTS idx_complexity_unique ON complexity_metrics(
+-- Dedup key: one row per (file, tool, metric, symbol, line, column). COALESCE
+-- folds the nullable parts so file-level metrics dedup too. The column keeps
+-- two anonymous functions on one line apart. Named _col: the index that
+-- lacked the column was idx_complexity_unique, and ensureForkTables checks
+-- for this name to know a table is current.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_complexity_unique_col ON complexity_metrics(
     file_path, tool, metric,
     COALESCE(symbol_name, ''),
-    COALESCE(start_line, -1)
+    COALESCE(start_line, -1),
+    COALESCE(start_column, -1)
 );

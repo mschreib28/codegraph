@@ -489,6 +489,7 @@ function walkTree(
         filePath,
         symbolName: getFunctionName(entry.node, entry.rule),
         startLine: entry.node.startPosition.row + 1,
+        startColumn: entry.node.startPosition.column,
         language,
         tool: 'native',
         metric: 'cyclomatic',

@@ -15,10 +15,19 @@ import { AnalyzerContext, ComplexityRecord, LanguageAnalyzer } from '../types';
 const SUPPORTED_LANGUAGES: Language[] = ['typescript', 'javascript', 'tsx', 'jsx'];
 const TIMEOUT_MS = 180_000;
 
-interface MadgeJson { [file: string]: string[] }
+export interface MadgeJson { [file: string]: string[] }
 
-function runMadge(projectRoot: string, paths: string[], json: 'deps' | 'circular'): Promise<unknown> {
-  return new Promise((resolve) => {
+/**
+ * Run madge and parse its JSON. Rejects when the command fails or prints
+ * something that is not the expected JSON, so a broken run is reported and
+ * never read as "no dependencies" (which would overwrite saved metrics).
+ * `--circular` exits non-zero when it finds a cycle, so for it a non-zero
+ * exit with a valid array on stdout is a success.
+ */
+export function runMadge(projectRoot: string, paths: string[], json: 'deps'): Promise<MadgeJson>;
+export function runMadge(projectRoot: string, paths: string[], json: 'circular'): Promise<string[][]>;
+export function runMadge(projectRoot: string, paths: string[], json: 'deps' | 'circular'): Promise<MadgeJson | string[][]> {
+  return new Promise((resolve, reject) => {
     // --basedir keeps madge's output relative to the project root, as the
     // indexed paths are, whatever roots are passed. A tsconfig is passed only
     // when there is one: madge fails outright on a missing --ts-config.
@@ -38,9 +47,30 @@ function runMadge(projectRoot: string, paths: string[], json: 'deps' | 'circular
       timeout: TIMEOUT_MS,
       windowsHide: true,
       maxBuffer: 128 * 1024 * 1024,
-    }, (_err, stdout) => {
-      if (!stdout) { resolve(json === 'circular' ? [] : {}); return; }
-      try { resolve(JSON.parse(stdout)); } catch { resolve(json === 'circular' ? [] : {}); }
+    }, (err, stdout, stderr) => {
+      const fail = (why: string) => {
+        const detail = String(stderr ?? '').trim().split('\n')[0];
+        reject(new Error(`madge ${json === 'circular' ? '--circular ' : ''}failed: ${why}${detail ? ` (${detail})` : ''}`));
+      };
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(String(stdout ?? ''));
+      } catch {
+        fail(err ? err.message : 'output was not JSON');
+        return;
+      }
+      if (json === 'circular') {
+        if (Array.isArray(parsed) && parsed.every((c) => Array.isArray(c))) resolve(parsed as string[][]);
+        else fail(err ? err.message : 'unexpected --circular output');
+        return;
+      }
+      if (err) { fail(err.message); return; }
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        && Object.values(parsed).every((v) => Array.isArray(v))) {
+        resolve(parsed as MadgeJson);
+      } else {
+        fail('unexpected output');
+      }
     });
   });
 }
@@ -53,16 +83,23 @@ export function createMadgeAnalyzer(available: boolean): LanguageAnalyzer {
     async analyze(ctx: AnalyzerContext): Promise<ComplexityRecord[]> {
       if (!available || ctx.files.length === 0) return [];
 
-      // madge needs entry roots, not a long file list. Pass distinct top-level dirs.
-      const roots = collectRoots(ctx.files);
-      const deps = (await runMadge(ctx.projectRoot, roots, 'deps')) as MadgeJson;
-      const circular = (await runMadge(ctx.projectRoot, roots, 'circular')) as string[][];
+      // The graph is built from every indexed JS/TS file, so a file's fan-in
+      // counts importers outside a scoped run's folder; records are kept for
+      // the scope's files only. madge takes entry roots, not a long file
+      // list: pass the distinct top-level dirs.
+      const roots = collectRoots(ctx.graphFiles ?? ctx.files);
+      const deps = await runMadge(ctx.projectRoot, roots, 'deps');
+      const circular = await runMadge(ctx.projectRoot, roots, 'circular');
 
+      // Paths are relative to the project root (--basedir); made POSIX like the index.
+      const posix = (p: string) => p.replace(/\\/g, '/');
       const fanOut = new Map<string, number>();
       const fanIn = new Map<string, number>();
-      for (const [file, targets] of Object.entries(deps)) {
+      for (const [rawFile, targets] of Object.entries(deps)) {
+        const file = posix(rawFile);
         fanOut.set(file, targets.length);
-        for (const tgt of targets) {
+        for (const rawTarget of targets) {
+          const tgt = posix(rawTarget);
           fanIn.set(tgt, (fanIn.get(tgt) ?? 0) + 1);
           if (!fanOut.has(tgt)) fanOut.set(tgt, 0);
         }
@@ -70,20 +107,15 @@ export function createMadgeAnalyzer(available: boolean): LanguageAnalyzer {
 
       const circularSet = new Set<string>();
       for (const cycle of circular) {
-        for (const f of cycle) circularSet.add(f);
+        for (const f of cycle) circularSet.add(posix(f));
       }
 
       const fileSet = new Set(ctx.files);
       const records: ComplexityRecord[] = [];
-      const seen = new Set<string>();
-      for (const rawFile of new Set([...fanOut.keys(), ...fanIn.keys()])) {
-        // Relative to the project root (--basedir); POSIX like the index.
-        const file = rawFile.replace(/\\/g, '/');
+      for (const file of new Set([...fanOut.keys(), ...fanIn.keys()])) {
         if (!fileSet.has(file)) continue;
-        if (seen.has(file)) continue;
-        seen.add(file);
 
-        const language = inferLanguage(file);
+        const language = ctx.fileLanguages?.get(file) ?? inferLanguage(file);
         const out = fanOut.get(file) ?? 0;
         const incoming = fanIn.get(file) ?? 0;
         records.push({

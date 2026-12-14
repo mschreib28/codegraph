@@ -188,6 +188,14 @@ describe('Native AST analyzer', () => {
     expect(callback?.value).toBe(2);
   });
 
+  it('tells two anonymous functions on one line apart by column', async () => {
+    const records = await runOn('h.ts', `const r = [1, 2].map((x) => x || 0).filter((y) => y && 1);\n`);
+    const anon = records.filter((r) => r.symbolName === null);
+    expect(anon).toHaveLength(2);
+    expect(anon.map((r) => r.startLine)).toEqual([1, 1]);
+    expect(new Set(anon.map((r) => r.startColumn)).size).toBe(2);
+  });
+
   it('handles Python: if/elif/and produces expected CC', async () => {
     const records = await runOn('g.py', [
       'def check(x, y):',
@@ -291,7 +299,7 @@ describe('complexity_metrics schema', () => {
     raw.close();
 
     const db = DatabaseConnection.open(dbPath);
-    expect(db.getDb().prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_complexity_unique'").get()).toBeDefined();
+    expect(db.getDb().prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_complexity_unique_col'").get()).toBeDefined();
     // The fork never takes a schema version of its own: upstream owns the chain.
     expect(CURRENT_SCHEMA_VERSION).toBe(17);
     expect(getCurrentVersion(db.getDb())).toBe(CURRENT_SCHEMA_VERSION);
@@ -322,14 +330,52 @@ describe('complexity_metrics schema', () => {
     const versions = (d.prepare('SELECT version, description FROM schema_versions WHERE version IN (4, 5) ORDER BY version').all() as Array<{ version: number; description: string }>);
     expect(versions.map((v) => v.version)).toEqual([4, 5]);
     expect(versions[1]!.description).toMatch(/return_type/);
-    // The fork's metrics survive.
+    // The fork's metrics survive, in the upgraded table.
     expect(new QueryBuilder(d).getAllComplexityMetrics()).toHaveLength(1);
+    expect(d.prepare("SELECT 1 FROM pragma_table_info('complexity_metrics') WHERE name = 'start_column'").get()).toBeDefined();
+    expect(d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_complexity_unique'").get()).toBeUndefined();
+    expect(d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_complexity_unique_col'").get()).toBeDefined();
     db.close();
 
     // Opening it again is an ordinary open.
     const again = DatabaseConnection.open(dbPath);
     expect(getCurrentVersion(again.getDb())).toBe(CURRENT_SCHEMA_VERSION);
     again.close();
+  });
+
+  it('upgrades a complexity table that has the old unique index (no start_column)', () => {
+    const dbPath = path.join(dir, 'old-index.db');
+    DatabaseConnection.initialize(dbPath).close();
+    // The table as the first port made it: no column, the column-less index.
+    const { db: raw } = createDatabase(dbPath);
+    raw.exec(`
+      DROP TABLE complexity_metrics;
+      CREATE TABLE complexity_metrics (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, file_path TEXT NOT NULL, node_id TEXT,
+        symbol_name TEXT, start_line INTEGER, language TEXT NOT NULL, tool TEXT NOT NULL,
+        metric TEXT NOT NULL, value REAL NOT NULL, computed_at INTEGER NOT NULL,
+        FOREIGN KEY (node_id) REFERENCES nodes(id) ON DELETE SET NULL
+      );
+      CREATE UNIQUE INDEX idx_complexity_unique ON complexity_metrics(
+        file_path, tool, metric, COALESCE(symbol_name, ''), COALESCE(start_line, -1));
+      INSERT INTO complexity_metrics (file_path, symbol_name, start_line, language, tool, metric, value, computed_at)
+        VALUES ('a.ts', NULL, 1, 'typescript', 'native', 'cyclomatic', 2, 0);
+    `);
+    raw.close();
+
+    const db = DatabaseConnection.open(dbPath);
+    const d = db.getDb();
+    expect(d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_complexity_unique'").get()).toBeUndefined();
+    expect(d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_complexity_unique_col'").get()).toBeDefined();
+    const q = new QueryBuilder(d);
+    expect(q.getAllComplexityMetrics()).toHaveLength(1);
+    // The new key tells two same-line functions apart.
+    q.insertComplexityRecords([
+      { filePath: 'a.ts', symbolName: null, startLine: 1, startColumn: 4, language: 'typescript', tool: 'native', metric: 'cyclomatic', value: 3, computedAt: 0 },
+      { filePath: 'a.ts', symbolName: null, startLine: 1, startColumn: 20, language: 'typescript', tool: 'native', metric: 'cyclomatic', value: 4, computedAt: 0 },
+    ]);
+    expect(q.getAllComplexityMetrics()).toHaveLength(3);
+    db.close();
   });
 });
 
@@ -604,6 +650,7 @@ describe('CodeGraph.analyzeComplexity', () => {
   let cg: CodeGraph;
 
   beforeEach(async () => {
+    vi.mocked(execFile).mockClear();
     madgeUnavailable();
     dir = tempDir();
     fs.mkdirSync(path.join(dir, 'src', 'core'), { recursive: true });
@@ -635,7 +682,9 @@ describe('CodeGraph.analyzeComplexity', () => {
   it('records cyclomatic complexity for every indexed language and links nodes', async () => {
     const summary = await cg.analyzeComplexity();
     expect(summary.toolsRun).toEqual(['native']);
-    expect(summary.toolsSkipped.map((s) => s.tool)).toEqual(['madge']);
+    // madge is opt-in: not run, not even probed.
+    expect(summary.toolsSkipped).toEqual([]);
+    expect(vi.mocked(execFile).mock.calls.some((c) => c[0] === 'npx')).toBe(false);
     expect(summary.filesAnalyzed).toBe(2);
     expect(summary.warnings).toEqual([]);
 
@@ -702,5 +751,129 @@ describe('CodeGraph.analyzeComplexity', () => {
 
     const bad = await handler.execute('codegraph_complexity', { action: 'explode' });
     expect(bad.isError).toBe(true);
+  });
+});
+
+/**
+ * Stand in for `npx --no-install madge`: the probe answers `version`, and a
+ * graph call answers what `respond` returns for it.
+ */
+function fakeMadge(respond: (args: string[]) => { err?: Error | null; stdout: string }): string[][] {
+  const calls: string[][] = [];
+  vi.mocked(execFile).mockImplementation(((cmd: string, args: any, opts: any, cb: any) => {
+    if (cmd !== 'npx') return (actualChildProcess.execFile as any)(cmd, args, opts, cb);
+    const callback = typeof opts === 'function' ? opts : cb;
+    calls.push(args);
+    const reply = args.includes('--version') ? { err: null, stdout: '8.0.0' } : respond(args);
+    setImmediate(() => callback(reply.err ?? null, reply.stdout, ''));
+    return { on: () => {} } as any;
+  }) as any);
+  return calls;
+}
+
+function exitError(code: number): Error {
+  return Object.assign(new Error(`Command failed with exit code ${code}`), { code });
+}
+
+describe('madge analyzer (opt-in)', () => {
+  afterEach(restoreExecFile);
+
+  it('builds the graph from every indexed JS/TS file and records only the scope', async () => {
+    const calls = fakeMadge((args) => args.includes('--circular')
+      ? { err: exitError(1), stdout: JSON.stringify([['src/b.ts', 'src/c.ts']]) } // --circular exits 1 on a cycle
+      : { stdout: JSON.stringify({ 'lib/a.ts': ['src/b.ts'], 'src/b.ts': ['src/c.ts'], 'src/c.ts': ['src/b.ts'] }) });
+    const { createMadgeAnalyzer } = await import('../src/complexity/analyzers/madge');
+    const records = await createMadgeAnalyzer(true).analyze({
+      projectRoot: os.tmpdir(),
+      files: ['src/b.ts'],
+      graphFiles: ['lib/a.ts', 'src/b.ts', 'src/c.ts'],
+      computedAt: 0,
+      warnings: [],
+    });
+    // Both top-level folders went to madge, not just the scope's.
+    expect(calls[0]).toEqual(expect.arrayContaining(['lib', 'src']));
+    const byMetric = Object.fromEntries(records.map((r) => [r.metric, r]));
+    expect(records.every((r) => r.filePath === 'src/b.ts')).toBe(true);
+    // lib/a.ts (outside the scope) and src/c.ts both import it.
+    expect(byMetric.fan_in?.value).toBe(2);
+    expect(byMetric.fan_out?.value).toBe(1);
+    expect(byMetric.is_circular?.value).toBe(1);
+  });
+
+  it.each([
+    ['a non-zero exit', { err: exitError(2), stdout: '' }],
+    ['output that is not JSON', { stdout: 'Processed 3 files' }],
+    ['JSON of the wrong shape', { stdout: '[1, 2]' }],
+  ])('rejects %s', async (_name, reply) => {
+    fakeMadge(() => reply);
+    const { createMadgeAnalyzer } = await import('../src/complexity/analyzers/madge');
+    await expect(createMadgeAnalyzer(true).analyze({
+      projectRoot: os.tmpdir(), files: ['a.ts'], computedAt: 0, warnings: [],
+    })).rejects.toThrow(/madge failed/);
+  });
+});
+
+describe('CodeGraph.analyzeComplexity with madge', () => {
+  let dir: string;
+  let cg: CodeGraph;
+
+  beforeEach(async () => {
+    dir = tempDir();
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'py'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src', 'a.ts'), "import { b } from './b';\nexport function a() { return b(); }\n");
+    fs.writeFileSync(path.join(dir, 'src', 'b.ts'), 'export function b() { return 1; }\n');
+    fs.writeFileSync(path.join(dir, 'py', 'm.py'), 'def m(x):\n    return x\n');
+    cg = await CodeGraph.init(dir, { index: true });
+  });
+
+  afterEach(() => {
+    cg.close();
+    cleanup(dir);
+    restoreExecFile();
+  });
+
+  it('stores madge metrics only when asked for', async () => {
+    fakeMadge((args) => args.includes('--circular')
+      ? { stdout: '[]' }
+      : { stdout: JSON.stringify({ 'src/a.ts': ['src/b.ts'], 'src/b.ts': [] }) });
+    const summary = await cg.analyzeComplexity({ madge: true });
+    expect(summary.toolsRun).toEqual(['native', 'madge']);
+    expect(cg.getComplexityForFile('src/b.ts').find((r) => r.metric === 'fan_in')?.value).toBe(1);
+  });
+
+  it('does not probe madge for a scope with no JS/TS files', async () => {
+    const calls = fakeMadge(() => ({ stdout: '{}' }));
+    const summary = await cg.analyzeComplexity({ madge: true, targetPath: 'py' });
+    expect(calls).toEqual([]);
+    expect(summary.toolsRun).toEqual(['native']);
+  });
+
+  it('keeps saved madge rows when a madge run fails, and says so', async () => {
+    fakeMadge((args) => args.includes('--circular')
+      ? { stdout: '[]' }
+      : { stdout: JSON.stringify({ 'src/a.ts': ['src/b.ts'], 'src/b.ts': [] }) });
+    await cg.analyzeComplexity({ madge: true });
+    const saved = cg.getComplexityMetrics().filter((r) => r.tool === 'madge');
+    expect(saved.length).toBeGreaterThan(0);
+
+    fakeMadge(() => ({ err: exitError(1), stdout: 'Error: something broke' }));
+    const summary = await cg.analyzeComplexity({ madge: true });
+    expect(summary.toolsRun).toEqual(['native']);
+    expect(summary.warnings).toEqual([expect.objectContaining({ tool: 'madge', reason: expect.stringMatching(/madge failed/) })]);
+    expect(cg.getComplexityMetrics().filter((r) => r.tool === 'madge')).toHaveLength(saved.length);
+
+    // A run without madge leaves them alone too.
+    await cg.analyzeComplexity();
+    expect(cg.getComplexityMetrics().filter((r) => r.tool === 'madge')).toHaveLength(saved.length);
+  });
+
+  it('stores two anonymous functions on one line as two rows', async () => {
+    fs.writeFileSync(path.join(dir, 'src', 'b.ts'), 'export const r = [1].map((x) => x || 0).filter((y) => y && 1);\n');
+    await cg.sync();
+    const summary = await cg.analyzeComplexity();
+    const anon = cg.getComplexityForFile('src/b.ts').filter((r) => r.symbolName === null);
+    expect(anon).toHaveLength(2);
+    expect(summary.metricsRecorded).toBe(cg.getComplexityMetrics().length);
   });
 });

@@ -6411,14 +6411,15 @@ export class QueryBuilder {
   private insertComplexityRecordsRaw(records: ComplexityRecordInput[]): void {
     if (records.length === 0) return;
     // INSERT OR REPLACE makes re-runs idempotent against the
-    // idx_complexity_unique constraint (file_path, tool, metric, symbol_name,
-    // start_line), so accidental double-runs don't accumulate stale rows.
+    // idx_complexity_unique_col constraint (file_path, tool, metric,
+    // symbol_name, start_line, start_column), so accidental double-runs don't
+    // accumulate stale rows.
     const stmt = this.db.prepare(`
       INSERT OR REPLACE INTO complexity_metrics (
-        file_path, node_id, symbol_name, start_line,
+        file_path, node_id, symbol_name, start_line, start_column,
         language, tool, metric, value, computed_at
       ) VALUES (
-        @filePath, @nodeId, @symbolName, @startLine,
+        @filePath, @nodeId, @symbolName, @startLine, @startColumn,
         @language, @tool, @metric, @value, @computedAt
       )
     `);
@@ -6428,6 +6429,7 @@ export class QueryBuilder {
         nodeId: r.nodeId ?? null,
         symbolName: r.symbolName ?? null,
         startLine: r.startLine ?? null,
+        startColumn: r.startColumn ?? null,
         language: r.language,
         tool: r.tool,
         metric: r.metric,
@@ -6458,16 +6460,19 @@ export class QueryBuilder {
   }
 
   /**
-   * Replace the metrics of a run's scope with `records`, and link them, in one
-   * transaction. `files` null replaces every row; otherwise only those files'
-   * rows are dropped first, so a run scoped to one directory keeps the rest.
+   * Replace the metrics a run produced with `records`, and link them, in one
+   * transaction. Only rows of `tools` (the tools that ran) are dropped first,
+   * so a tool that wasn't run or failed keeps its saved rows; `files` null
+   * means the whole project, otherwise only those files' rows go, so a run
+   * scoped to one directory keeps the rest.
    */
-  replaceComplexityRecords(records: ComplexityRecordInput[], files: string[] | null): void {
+  replaceComplexityRecords(records: ComplexityRecordInput[], files: string[] | null, tools: readonly string[]): void {
     this.db.transaction(() => {
-      if (files === null) {
-        this.clearComplexityMetrics();
-      } else {
-        for (const f of files) this.deleteComplexityMetricsByFile(f);
+      const byTool = this.db.prepare('DELETE FROM complexity_metrics WHERE tool = ?');
+      const byFileTool = this.db.prepare('DELETE FROM complexity_metrics WHERE file_path = ? AND tool = ?');
+      for (const tool of tools) {
+        if (files === null) byTool.run(tool);
+        else for (const f of files) byFileTool.run(f, tool);
       }
       this.insertComplexityRecordsRaw(records);
       this.linkComplexityToNodes();
@@ -6511,7 +6516,7 @@ export class QueryBuilder {
   getAllComplexityMetrics(): ComplexityMetricRow[] {
     if (!this.hasSchema('complexity_metrics')) return [];
     const rows = this.db.prepare(`
-      SELECT file_path, node_id, symbol_name, start_line,
+      SELECT file_path, node_id, symbol_name, start_line, start_column,
              language, tool, metric, value, computed_at
       FROM complexity_metrics
     `).all() as ComplexityMetricDbRow[];
@@ -6524,7 +6529,7 @@ export class QueryBuilder {
   getComplexityForFile(filePath: string): ComplexityMetricRow[] {
     if (!this.hasSchema('complexity_metrics')) return [];
     const rows = this.db.prepare(`
-      SELECT file_path, node_id, symbol_name, start_line,
+      SELECT file_path, node_id, symbol_name, start_line, start_column,
              language, tool, metric, value, computed_at
       FROM complexity_metrics
       WHERE file_path = ?
@@ -6540,6 +6545,7 @@ export interface ComplexityRecordInput {
   nodeId?: string | null;
   symbolName?: string | null;
   startLine?: number | null;
+  startColumn?: number | null;
   language: string;
   tool: string;
   metric: string;
@@ -6553,6 +6559,7 @@ export interface ComplexityMetricRow {
   nodeId: string | null;
   symbolName: string | null;
   startLine: number | null;
+  startColumn: number | null;
   language: string;
   tool: string;
   metric: string;
@@ -6565,6 +6572,7 @@ interface ComplexityMetricDbRow {
   node_id: string | null;
   symbol_name: string | null;
   start_line: number | null;
+  start_column: number | null;
   language: string;
   tool: string;
   metric: string;
@@ -6578,6 +6586,7 @@ function rowToComplexityMetric(r: ComplexityMetricDbRow): ComplexityMetricRow {
     nodeId: r.node_id,
     symbolName: r.symbol_name,
     startLine: r.start_line,
+    startColumn: r.start_column,
     language: r.language,
     tool: r.tool,
     metric: r.metric,

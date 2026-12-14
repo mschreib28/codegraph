@@ -365,49 +365,76 @@ const migrations: Migration[] = [
  * on the next sync, and a database migrated by the fork would then skip
  * upstream's real N. Keep in lockstep with schema.sql.
  *
- * complexity_metrics: empty until `codegraph complexity` runs. The dedup only
- * has work on a database the fork built before it carried the UNIQUE index.
- * A current database costs one read of sqlite_master and takes no lock.
+ * complexity_metrics: empty until `codegraph complexity` runs. An older fork
+ * table is upgraded in place: start_column added, the unique index rebuilt
+ * under its new name (the dedup only has work on a table that predates a
+ * unique index). A current database costs one read and takes no lock.
  */
 export function ensureForkTables(db: SqliteDatabase): void {
   // A plain read first: DDL takes the write lock, and opening a current
-  // index must not wait on another process that is writing (#2980).
-  const present = db
+  // index must not wait on another process that is writing (#2980). Current
+  // means the table, its start_column and the unique index that includes it.
+  if (forkTablesCurrent(db)) return;
+  db.transaction(() => {
+    // Another process may have upgraded it while this one waited for the lock.
+    if (forkTablesCurrent(db)) return;
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS complexity_metrics (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        file_path TEXT NOT NULL,
+        node_id TEXT,
+        symbol_name TEXT,
+        start_line INTEGER,
+        start_column INTEGER,
+        language TEXT NOT NULL,
+        tool TEXT NOT NULL,
+        metric TEXT NOT NULL,
+        value REAL NOT NULL,
+        computed_at INTEGER NOT NULL,
+        FOREIGN KEY (node_id) REFERENCES nodes(id) ON DELETE SET NULL
+      );
+    `);
+    // A table an earlier fork build made has no start_column, and a unique
+    // index without it, which would still merge same-line anonymous functions.
+    const hasColumn = db
+      .prepare("SELECT 1 FROM pragma_table_info('complexity_metrics') WHERE name = 'start_column'")
+      .get() !== undefined;
+    if (!hasColumn) db.exec('ALTER TABLE complexity_metrics ADD COLUMN start_column INTEGER');
+    db.exec(`
+      DROP INDEX IF EXISTS idx_complexity_unique;
+      CREATE INDEX IF NOT EXISTS idx_complexity_file ON complexity_metrics(file_path);
+      CREATE INDEX IF NOT EXISTS idx_complexity_node ON complexity_metrics(node_id);
+      CREATE INDEX IF NOT EXISTS idx_complexity_metric ON complexity_metrics(metric, value);
+      CREATE INDEX IF NOT EXISTS idx_complexity_tool ON complexity_metrics(tool);
+      DELETE FROM complexity_metrics WHERE id NOT IN (
+        SELECT MAX(id) FROM complexity_metrics
+        GROUP BY file_path, tool, metric,
+                 COALESCE(symbol_name, ''),
+                 COALESCE(start_line, -1),
+                 COALESCE(start_column, -1)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_complexity_unique_col ON complexity_metrics(
+        file_path, tool, metric,
+        COALESCE(symbol_name, ''),
+        COALESCE(start_line, -1),
+        COALESCE(start_column, -1)
+      );
+    `);
+  }, { immediate: true })();
+}
+
+/** Whether the fork's tables are already in their current shape (reads only). */
+function forkTablesCurrent(db: SqliteDatabase): boolean {
+  const row = db
     .prepare(
-      "SELECT COUNT(*) AS n FROM sqlite_master WHERE (type = 'table' AND name = 'complexity_metrics') OR (type = 'index' AND name = 'idx_complexity_unique')"
+      `SELECT
+         (SELECT COUNT(*) FROM sqlite_master
+           WHERE (type = 'table' AND name = 'complexity_metrics')
+              OR (type = 'index' AND name = 'idx_complexity_unique_col'))
+       + (SELECT COUNT(*) FROM pragma_table_info('complexity_metrics') WHERE name = 'start_column') AS n`
     )
     .get() as { n: number } | undefined;
-  if (present?.n === 2) return;
-  db.exec(`
-        CREATE TABLE IF NOT EXISTS complexity_metrics (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          file_path TEXT NOT NULL,
-          node_id TEXT,
-          symbol_name TEXT,
-          start_line INTEGER,
-          language TEXT NOT NULL,
-          tool TEXT NOT NULL,
-          metric TEXT NOT NULL,
-          value REAL NOT NULL,
-          computed_at INTEGER NOT NULL,
-          FOREIGN KEY (node_id) REFERENCES nodes(id) ON DELETE SET NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_complexity_file ON complexity_metrics(file_path);
-        CREATE INDEX IF NOT EXISTS idx_complexity_node ON complexity_metrics(node_id);
-        CREATE INDEX IF NOT EXISTS idx_complexity_metric ON complexity_metrics(metric, value);
-        CREATE INDEX IF NOT EXISTS idx_complexity_tool ON complexity_metrics(tool);
-        DELETE FROM complexity_metrics WHERE id NOT IN (
-          SELECT MAX(id) FROM complexity_metrics
-          GROUP BY file_path, tool, metric,
-                   COALESCE(symbol_name, ''),
-                   COALESCE(start_line, -1)
-        );
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_complexity_unique ON complexity_metrics(
-          file_path, tool, metric,
-          COALESCE(symbol_name, ''),
-          COALESCE(start_line, -1)
-        );
-      `);
+  return row?.n === 3;
 }
 
 /**
