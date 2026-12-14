@@ -1,5 +1,6 @@
 import { getNodeText, getChildByField } from '../tree-sitter-helpers';
 import type { LanguageExtractor } from '../tree-sitter-types';
+import { minOf } from '../../utils';
 
 export const pythonExtractor: LanguageExtractor = {
   functionTypes: ['function_definition'],
@@ -16,6 +17,40 @@ export const pythonExtractor: LanguageExtractor = {
   bodyField: 'body',
   paramsField: 'parameters',
   returnField: 'return_type',
+  /**
+   * Python states intent in a docstring — a bare string literal as the first
+   * statement of the body — not in a preceding comment, so the comment-sibling
+   * walk never reached it and the prose never entered the index (#1905).
+   *
+   * Reads `string_content` rather than slicing quotes off the raw text: the
+   * grammar already separates delimiters from body, which keeps `r`/`u`
+   * prefixes and both `"""` and `'''` forms working without a regex per case.
+   * Bytes and f-strings are not Python docstrings.
+   */
+  getBodyDocstring: (node, source) => {
+    const body = node.type === 'module' ? node : getChildByField(node, 'body');
+    if (!body) return undefined;
+    const first = body.namedChildren.find((c) => c.type !== 'comment');
+    if (!first || first.type !== 'expression_statement') return undefined;
+    if (first.namedChildCount !== 1 || first.children.some((c) => c.type === ',')) return undefined;
+    let literal = first.namedChild(0);
+    while (literal?.type === 'parenthesized_expression') {
+      literal = literal.namedChildren.find((c) => c.type !== 'comment') ?? null;
+    }
+    if (!literal) return undefined;
+    const strings = literal.type === 'concatenated_string'
+      ? literal.namedChildren.filter((c) => c.type !== 'comment') : [literal];
+    let raw = '';
+    for (const string of strings) {
+      if (string.type !== 'string') return undefined;
+      const start = string.namedChildren.find((c) => c.type === 'string_start');
+      if (!start || /[bf]/i.test(getNodeText(start, source))) return undefined;
+      if (!string.namedChildren.some((c) => c.type === 'string_end')) return undefined;
+      const content = string.namedChildren.find((c) => c.type === 'string_content');
+      if (content) raw += getNodeText(content, source);
+    }
+    return dedentDocstring(raw) || undefined;
+  },
   getSignature: (node, source) => {
     const params = getChildByField(node, 'parameters');
     const returnType = getChildByField(node, 'return_type');
@@ -50,13 +85,32 @@ export const pythonExtractor: LanguageExtractor = {
     // import_statement creates multiple imports - return null for core fallback
     return null;
   },
-  extractVariables: (node, source) => {
-    const left = getChildByField(node, 'left') || node.namedChild(0);
-    const right = getChildByField(node, 'right') || node.namedChild(1);
-    if (!left || left.type !== 'identifier') return [];
-    const name = getNodeText(left, source);
-    const initValue = right ? getNodeText(right, source).slice(0, 100) : undefined;
-    const initSignature = initValue ? `= ${initValue}${initValue.length >= 100 ? '...' : ''}` : undefined;
-    return [{ name, signature: initSignature }];
-  },
 };
+
+/**
+ * A docstring is indented to its definition, so every line after the first
+ * carries that indentation. Strip the common prefix (PEP 257's rule: the first
+ * line is exempt because it starts right after the opening quotes) and drop
+ * blank edges, so the stored prose reads the same as a comment-derived one.
+ */
+function dedentDocstring(raw: string): string {
+  const lines = raw.replace(/\r\n?/g, '\n').split('\n').map((line) => {
+    let column = 0;
+    return Array.from(line, (char) => {
+      const width = char === '\t' ? 8 - column % 8 : 1;
+      column += width;
+      return char === '\t' ? ' '.repeat(width) : char;
+    }).join('');
+  });
+  const rest = lines.slice(1).filter((l) => l.trim().length > 0);
+  const indent = rest.length === 0
+    ? 0
+    : minOf(rest.map((l) => l.length - l.trimStart().length));
+  const out = [
+    lines[0]?.trim() ?? '',
+    ...lines.slice(1).map((l) => l.slice(indent).trimEnd()),
+  ];
+  while (out.length > 0 && out[0]!.trim() === '') out.shift();
+  while (out.length > 0 && out[out.length - 1]!.trim() === '') out.pop();
+  return out.join('\n');
+}

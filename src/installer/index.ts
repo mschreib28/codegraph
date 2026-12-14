@@ -2,7 +2,11 @@
  * CodeGraph Interactive Installer
  *
  * Multi-target: writes MCP server config + instructions for the
- * agents the user picks (Claude Code, Cursor, Codex CLI, opencode).
+ * agents the user picks (Claude Code, Cursor, Codex CLI, opencode,
+ * Hermes Agent, Gemini CLI, Antigravity IDE, Kiro, GitHub Copilot in
+ * VS Code / the Copilot CLI / JetBrains IDEs, IBM Bob, Factory Droid,
+ * Windsurf, Qwen Code, DeepSeek Harness, Grok Build, Kimi Code, the
+ * Qoder CLI, and Pi).
  * Defaults to the Claude-only behavior for backwards compatibility
  * when no targets are explicitly chosen and nothing else is detected.
  *
@@ -20,7 +24,15 @@ import {
   getTarget,
   resolveTargetFlag,
 } from './targets/registry';
-import type { AgentTarget, Location } from './targets/types';
+import type { AgentTarget, Location, TargetId, WriteResult } from './targets/types';
+// Import the lightweight submodules directly (not the ../sync barrel, which
+// re-exports FileWatcher and would transitively pull in ../extraction — the
+// installer must stay importable even when native modules can't load).
+import { watchDisabledReason } from '../sync/watch-policy';
+import { isGitRepo, isSyncHookInstalled, installGitSyncHook } from '../sync/git-hooks';
+import { getCodeGraphDir, unsafeIndexRootReason } from '../directory';
+import { getTelemetry, TELEMETRY_DOCS } from '../telemetry';
+import { maybeOfferBetaSignup } from './beta-signup';
 
 // Backwards-compat: keep these named exports — downstream code may
 // import them. The shim in `config-writer.ts` continues to re-export
@@ -28,10 +40,8 @@ import type { AgentTarget, Location } from './targets/types';
 export {
   writeMcpConfig,
   writePermissions,
-  writeClaudeMd,
   hasMcpConfig,
   hasPermissions,
-  hasClaudeMdSection,
 } from './config-writer';
 export type { InstallLocation } from './config-writer';
 
@@ -41,9 +51,6 @@ export type { InstallLocation } from './config-writer';
 const importESM = new Function('specifier', 'return import(specifier)') as
   (specifier: string) => Promise<typeof import('@clack/prompts')>;
 
-function formatNumber(n: number): string {
-  return n.toLocaleString();
-}
 
 function getVersion(): string {
   try {
@@ -86,19 +93,22 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
   // --yes implies all defaults; explicit flags still win.
   const useDefaults = opts.yes === true;
 
-  // Step 1: make sure a lasting `codegraph` executable is on PATH. The
-  // agent configs we write launch `codegraph serve --mcp`, so a config
-  // without the executable is a broken install. Under --yes we accept the
-  // default answer (install globally) when it's missing.
-  let serverOnPath = hasLastingCodegraphOnPath();
-  if (useDefaults) {
-    if (!serverOnPath) {
-      installGlobally(clack);
-      serverOnPath = hasLastingCodegraphOnPath();
-    }
-  } else {
+  // Step 1: which agent targets? Asked FIRST so the user knows what
+  // they're committing to before we touch npm or disk. Detection
+  // probes the user-provided location if known, else 'global' as the
+  // most common default — labels are a hint, not load-bearing.
+  const detectionLocation: Location = opts.location ?? 'global';
+  const targets = await resolveTargets(clack, opts, detectionLocation, useDefaults);
+  if (targets.length === 0) {
+    clack.outro('No agent targets selected — nothing to do.');
+    return;
+  }
+
+  // Step 2: install the codegraph npm package on PATH (always offered;
+  // matches existing behavior). Skipped when --yes (assume present).
+  if (!useDefaults) {
     const shouldInstallGlobally = await clack.confirm({
-      message: 'Install codegraph globally? (Required for MCP server)',
+      message: 'Install the codegraph CLI on your PATH? (Required so agents can launch the MCP server)',
       initialValue: true,
     });
     if (clack.isCancel(shouldInstallGlobally)) {
@@ -106,51 +116,64 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
       process.exit(0);
     }
     if (shouldInstallGlobally) {
-      installGlobally(clack);
-      serverOnPath = hasLastingCodegraphOnPath();
+      const s = clack.spinner();
+      s.start('Installing codegraph CLI...');
+      try {
+        // Generous bound (slow networks / cold npm cache) — but bounded, so a
+        // wedged npm can't hang the interactive installer forever (#1139).
+        execSync('npm install -g @colbymchenry/codegraph', { stdio: 'pipe', windowsHide: true, timeout: 120_000 });
+        s.stop('Installed codegraph CLI on PATH');
+      } catch {
+        s.stop('Could not install (permission denied)');
+        clack.log.warn('Try: sudo npm install -g @colbymchenry/codegraph');
+      }
     } else {
-      clack.log.info('Skipped global install — MCP server may not work without it');
+      clack.log.info('Skipped CLI install — agents will not be able to launch the MCP server without it');
     }
   }
 
-  // Step 2: install location.
+  // Step 3: where the per-agent config files should land.
   let location: Location;
   if (opts.location) {
     location = opts.location;
   } else if (useDefaults) {
     location = 'global';
   } else {
-    const sel = await clack.select({
-      message: 'Where would you like to install?',
-      options: [
-        { value: 'global' as const, label: 'Global', hint: 'available in all projects' },
-        { value: 'local' as const, label: 'Local',  hint: 'this project only' },
-      ],
-      initialValue: 'global' as const,
-    });
-    if (clack.isCancel(sel)) {
-      clack.cancel('Installation cancelled.');
-      process.exit(0);
+    // If every selected target is global-only (e.g. the Copilot CLI), skip the
+    // prompt and force user-wide — project-local would just produce
+    // skip warnings.
+    const allGlobalOnly = targets.every((t) => !t.supportsLocation('local'));
+    if (allGlobalOnly) {
+      location = 'global';
+      clack.log.info('Writing user-wide configs (selected agents have no project-local config).');
+    } else {
+      const sel = await clack.select({
+        message: 'Apply agent configs to all your projects, or just this one?',
+        options: [
+          { value: 'global' as const, label: 'All projects', hint: '~/.claude, ~/.cursor, etc.' },
+          { value: 'local'  as const, label: 'Just this project', hint: './.claude, ./.cursor, etc.' },
+        ],
+        initialValue: 'global' as const,
+      });
+      if (clack.isCancel(sel)) {
+        clack.cancel('Installation cancelled.');
+        process.exit(0);
+      }
+      location = sel;
     }
-    location = sel;
   }
 
-  // Step 3: which agent targets?
-  const targets = await resolveTargets(clack, opts, location, useDefaults);
-  if (targets.length === 0) {
-    clack.log.info('No agent targets selected — skipping agent config writes.');
-  }
-
-  // Step 4: auto-allow permissions (only meaningful for Claude;
-  // skipped silently by other targets).
+  // Step 4: auto-allow permissions (only meaningful for Claude Code and
+  // Qwen Code; skipped silently by other targets).
+  const autoAllowAgents = targets.filter((t) => t.id === 'claude' || t.id === 'qwen').map((t) => t.displayName);
   let autoAllow: boolean;
   if (opts.autoAllow !== undefined) {
     autoAllow = opts.autoAllow;
   } else if (useDefaults) {
     autoAllow = true;
-  } else if (targets.some((t) => t.id === 'claude')) {
+  } else if (autoAllowAgents.length > 0) {
     const ans = await clack.confirm({
-      message: 'Auto-allow CodeGraph commands? (Skips permission prompts in Claude Code)',
+      message: `Auto-allow CodeGraph commands? (Skips permission prompts in ${autoAllowAgents.join(' and ')})`,
       initialValue: true,
     });
     if (clack.isCancel(ans)) {
@@ -162,7 +185,58 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
     autoAllow = false;
   }
 
+  // Step 4½: anonymous usage telemetry — a visible default-on toggle, asked
+  // exactly once. Skipped when an env var (DO_NOT_TRACK / CODEGRAPH_TELEMETRY)
+  // already decides, or when a previous run stored a choice — re-runs and
+  // upgrades never re-ask.
+  if (!useDefaults && getTelemetry().getStatus().decidedBy === 'default' && !getTelemetry().hasStoredChoice()) {
+    const share = await clack.confirm({
+      message: 'Share anonymous usage stats? (No code, paths, or names — see TELEMETRY.md)',
+      initialValue: true,
+    });
+    if (clack.isCancel(share)) {
+      // Don't kill the install over the telemetry question — leave it
+      // undecided (the documented default + first-run notice applies later).
+      clack.log.info('Skipped — manage anytime with `codegraph telemetry on|off`.');
+    } else {
+      getTelemetry().setEnabled(share, 'installer');
+      clack.log.info(
+        share
+          ? `Thanks! Exactly what is collected: ${TELEMETRY_DOCS}`
+          : 'Telemetry disabled — nothing will be collected or sent.',
+      );
+    }
+  }
+
+  // Step 4¾: front-load prompt hook. A UserPromptSubmit hook that runs
+  // `codegraph prompt-hook` — it injects codegraph_explore context on
+  // structural ("how / where / trace / impact") prompts so the agent reliably
+  // reaches for the graph instead of grepping. Opt-in, default-yes. Offered
+  // only when a chosen target has such a hook (Claude Code, Codex CLI: #3335);
+  // other targets ignore the option. `undefined` (none of them / not asked)
+  // leaves any existing hook untouched.
+  let promptHook: boolean | undefined;
+  const hookQuestion = promptHookQuestion(targets);
+  if (hookQuestion !== null) {
+    if (useDefaults) {
+      promptHook = true; // --yes → on
+    } else {
+      const ans = await clack.confirm({
+        message: hookQuestion,
+        initialValue: true,
+      });
+      if (clack.isCancel(ans)) {
+        clack.cancel('Installation cancelled.');
+        process.exit(0);
+      }
+      promptHook = ans; // false → opt out; install() strips any prior hook
+    }
+  }
+
   // Step 5: per-target install loop.
+  const installedIds: TargetId[] = [];
+  let sawCreated = false;
+  let sawUpdated = false;
   for (const target of targets) {
     if (!target.supportsLocation(location)) {
       clack.log.warn(
@@ -170,11 +244,16 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
       );
       continue;
     }
-    const result = target.install(location, { autoAllow });
+    const result = target.install(location, { autoAllow, promptHook });
+    installedIds.push(target.id);
     for (const file of result.files) {
+      if (file.action === 'created') sawCreated = true;
+      if (file.action === 'updated') sawUpdated = true;
       const verb = file.action === 'unchanged'
         ? 'Unchanged'
-        : file.action === 'created' ? 'Created' : 'Updated';
+        : file.action === 'created' ? 'Created'
+          : file.action === 'removed' ? 'Removed'
+            : 'Updated';
       clack.log.success(`${target.displayName}: ${verb} ${tildify(file.path)}`);
     }
     for (const note of result.notes ?? []) {
@@ -182,24 +261,43 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
     }
   }
 
-  // Step 6: for local install, initialize the project.
-  if (location === 'local') {
-    await initializeLocalProject(clack);
+  // Telemetry: which agents were configured, where, fresh-vs-upgrade (derived
+  // from the file actions above). Target IDs and the location enum only.
+  if (installedIds.length > 0) {
+    getTelemetry().recordLifecycle('install', {
+      targets: installedIds,
+      scope: location,
+      kind: sawCreated ? 'fresh' : sawUpdated ? 'upgrade' : 'reinstall',
+    });
   }
 
-  if (location === 'global') {
-    clack.note('cd your-project\ncodegraph init -i', 'Quick start');
+  // Step 5½: CodeGraph Pro beta opt-in — the same waitlist as the
+  // getcodegraph.com homepage form, offered once per machine at the end of a
+  // successful install (and after `codegraph upgrade` — the shared gate in
+  // maybeOfferBetaSignup means whichever asks first is the ONLY ask ever).
+  // Strictly opt-in (user answers yes AND types an email), never shown under
+  // --yes, and any yes/no answer is stored so nothing re-asks. Cancel or a
+  // failed submit stores nothing, so a later install/upgrade may offer again.
+  if (!useDefaults && installedIds.length > 0) {
+    await maybeOfferBetaSignup({ source: 'cli-install' });
   }
 
-  if (targets.length > 0 && !serverOnPath) {
-    clack.log.error(
-      'The `codegraph` command is not on your PATH, so your agents cannot start the MCP server.\n' +
-      'Install it with: npm install -g @mschreib28/codegraph',
-    );
-    process.exitCode = 1;
-    clack.outro('Agent configs written, but the CodeGraph server is not installed.');
-    return;
-  }
+  // Step 6: install wires up agents only — it deliberately does NOT index.
+  // Building the per-project graph is the user's explicit `codegraph init`
+  // (or `index`), so they choose what gets indexed and when, and we never
+  // index a surprise directory (e.g. a shell sitting in $HOME). Same next step
+  // regardless of global/local scope.
+  clack.note(
+    (location === 'local'
+      ? 'codegraph init        # build this project’s graph (one time; auto-syncs after)'
+      : 'cd <your-project>\ncodegraph init        # build a project’s graph (one time; auto-syncs after)') +
+      '\n# (codegraph install --init does both steps in one command)',
+    'Next: index a project',
+  );
+
+  // Deliver buffered telemetry while we're already in a long interactive
+  // command — bounded (~1.5s worst case), invisible after a multi-second install.
+  await getTelemetry().flushNow();
 
   const finalNote = targets.length > 0
     ? `Done! Restart your agent${targets.length > 1 ? 's' : ''} to use CodeGraph.`
@@ -207,49 +305,330 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
   clack.outro(finalNote);
 }
 
-function installGlobally(clack: typeof import('@clack/prompts')): void {
-  const s = clack.spinner();
-  s.start('Installing codegraph globally...');
-  try {
-    execSync('npm install -g @mschreib28/codegraph', { stdio: 'pipe' });
-    s.stop('Installed codegraph globally');
-  } catch {
-    s.stop('Could not install globally (permission denied)');
-    clack.log.warn('Try: sudo npm install -g @mschreib28/codegraph');
-  }
+export interface RunUninstallerOptions {
+  /**
+   * Comma-separated target list, or `auto` / `all` / `none`. Defaults
+   * to `all` — uninstall sweeps every known agent and reports which
+   * ones it actually touched, so the user doesn't have to know where
+   * they configured it.
+   */
+  target?: string;
+  /** Skip the location prompt; use this value directly. */
+  location?: Location;
+  /** Non-interactive: location=global, target=all, no prompts. */
+  yes?: boolean;
+  /** Remove agent configs only — leave the CLI binary installed. */
+  keepCli?: boolean;
+  /**
+   * `__filename` of the CLI entry (dist/bin/codegraph.js) — install-method
+   * detection is keyed off the running binary's real location.
+   */
+  cliFilename?: string;
+}
+
+export type UninstallStatus = 'removed' | 'not-configured' | 'unsupported';
+
+/**
+ * Per-target outcome of an uninstall sweep. `removed` means we deleted
+ * at least one thing; `not-configured` means the agent had no codegraph
+ * config at this location (nothing to do); `unsupported` means the
+ * agent has no config concept for this location (e.g. the Copilot CLI
+ * is global-only, so a `local` uninstall skips it).
+ */
+export interface UninstallReport {
+  id: TargetId;
+  displayName: string;
+  status: UninstallStatus;
+  /** Absolute paths we actually edited/removed (action === 'removed'). */
+  removedPaths: string[];
+  /** Verbatim notes from the target (rare for uninstall). */
+  notes: string[];
 }
 
 /**
- * True when some PATH entry outside npx's temporary cache (`_npx`) holds
- * a `codegraph` executable. We walk PATH ourselves instead of using
- * `command -v`, which reports only the first match: an npx copy earlier
- * in PATH would hide a valid global install.
+ * Pure uninstall sweep — no prompts, no I/O beyond the targets' own
+ * file edits. Exposed (and unit-tested) separately from the clack UI in
+ * `runUninstaller` so the aggregation logic can be asserted directly.
+ *
+ * Each target's `uninstall()` is already safe to call when nothing was
+ * installed (it returns `not-found` actions), so this is safe to run
+ * across every target unconditionally.
  */
-export function hasLastingCodegraphOnPath(): boolean {
-  const isWin = process.platform === 'win32';
-  const exts = isWin
-    ? (process.env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
-    : [''];
-  const dirs = (process.env.PATH ?? '')
-    .split(path.delimiter)
-    // Windows allows quoted PATH entries ("C:\\Program Files\\x"); the
-    // quotes aren't part of the directory name.
-    .map((d) => (isWin ? d.trim().replace(/^"(.*)"$/, '$1') : d))
-    .filter(Boolean);
-  for (const dir of dirs) {
-    if (/[\\/]_npx([\\/]|$)/.test(dir)) continue;
-    for (const ext of exts) {
-      const candidate = path.join(dir, 'codegraph' + ext);
-      try {
-        if (!fs.statSync(candidate).isFile()) continue;
-        if (!isWin) fs.accessSync(candidate, fs.constants.X_OK);
-        return true;
-      } catch {
-        /* not here */
+export function uninstallTargets(
+  targets: readonly AgentTarget[],
+  location: Location,
+): UninstallReport[] {
+  return targets.map((target) => {
+    if (!target.supportsLocation(location)) {
+      const only: Location = location === 'local' ? 'global' : 'local';
+      return {
+        id: target.id,
+        displayName: target.displayName,
+        status: 'unsupported' as const,
+        removedPaths: [],
+        notes: [`no ${location} config — this agent is ${only}-only`],
+      };
+    }
+    const result = target.uninstall(location);
+    const removedPaths = result.files
+      .filter((f) => f.action === 'removed')
+      .map((f) => f.path);
+    return {
+      id: target.id,
+      displayName: target.displayName,
+      status: removedPaths.length > 0 ? ('removed' as const) : ('not-configured' as const),
+      removedPaths,
+      notes: result.notes ?? [],
+    };
+  });
+}
+
+export type RefreshStatus = 'refreshed' | 'unchanged' | 'not-configured' | 'unsupported' | 'failed';
+
+/**
+ * Per-target outcome of a refresh sweep. `refreshed` means at least one
+ * filesystem entry was created, updated, or removed; `unchanged` means the target was
+ * already current (every write reported byte-identical); `failed` means a
+ * write threw (`error` says why); the other two mirror `UninstallStatus`.
+ */
+export interface RefreshReport {
+  id: TargetId;
+  displayName: string;
+  location: Location;
+  status: RefreshStatus;
+  /** Absolute paths created, updated, or removed by the refresh. */
+  changedPaths: string[];
+  /** Why the refresh of this target failed (status `failed` only). */
+  error?: string;
+}
+
+/**
+ * The front-load question, naming the chosen agents it applies to, or null
+ * when none of them has a prompt hook and there is nothing to ask.
+ */
+export function promptHookQuestion(targets: readonly AgentTarget[]): string | null {
+  const names = targets.filter((t) => t.supportsPromptHook).map((t) => t.displayName);
+  if (names.length === 0) return null;
+  const where = names.length === 1 ? `${names[0]} only` : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+  return `Front-load CodeGraph on “how / where / trace” prompts? Auto-injects structural context so answers need fewer steps (adds a moment to those prompts; ${where}).`;
+}
+
+/**
+ * Pure refresh sweep — re-runs `install()` for every target that is
+ * ALREADY configured at `location`, so the surfaces a previous version
+ * wrote (the marker-fenced instructions section, the MCP server entry,
+ * the legacy-hook cleanups) match the binary that will serve them.
+ * Without this, those files keep the wording — and the tool names — of
+ * whatever version first wrote them, no matter how many upgrades later.
+ *
+ * Strictly a refresh, never a first install:
+ *   - targets that aren't `alreadyConfigured` are skipped untouched;
+ *   - permissions are not written (`autoAllow: false`) and the prompt
+ *     hook is left as-is (`promptHook: undefined`), so choices the user
+ *     made at install time — or by hand since — are preserved;
+ *   - a `local` sweep from a folder that holds no project — the home
+ *     folder, a folder above it, a filesystem root: the folders `init`
+ *     refuses — finds nothing configured there (see below).
+ *
+ * Every write underneath is the targets' own idempotent upsert, so a
+ * re-run on an already-current machine reports `unchanged` everywhere.
+ * Exposed (and unit-tested) separately from the CLI wiring, same as
+ * `uninstallTargets`.
+ */
+export function refreshTargets(
+  targets: readonly AgentTarget[],
+  location: Location,
+): RefreshReport[] {
+  // A local install belongs to the project the command runs in. `codegraph
+  // upgrade` sweeps both locations from wherever the terminal is, and a new
+  // terminal opens in the home folder, where an agent's project file and its
+  // user-wide one are the same file (`./.cursor/mcp.json` is
+  // `~/.cursor/mcp.json`). Detection there takes the global install for a
+  // local one, and re-installing it as local rewrites the user's own setup:
+  // Cursor's server gets pinned to the home folder, and `~/AGENTS.md`,
+  // `~/GEMINI.md` and `~/QWEN.md` appear (#3234). No project, no local install.
+  const noProjectHere = location === 'local' && unsafeIndexRootReason(process.cwd()) !== null;
+  return targets.map((target) => {
+    const base = { id: target.id, displayName: target.displayName, location };
+    if (!target.supportsLocation(location)) {
+      return { ...base, status: 'unsupported' as const, changedPaths: [] };
+    }
+    if (noProjectHere || !target.detect(location).alreadyConfigured) {
+      return { ...base, status: 'not-configured' as const, changedPaths: [] };
+    }
+    let result: WriteResult;
+    try {
+      result = target.install(location, { autoAllow: false, promptHook: undefined });
+    } catch (err) {
+      // One agent's file that can't be written (a symbolic link to a
+      // read-only file, say: #2721) must not stop the rest of the sweep
+      // `codegraph upgrade` runs.
+      const error = err instanceof Error ? err.message : String(err);
+      return { ...base, status: 'failed' as const, changedPaths: [], error };
+    }
+    const changedPaths = result.files
+      .filter((f) => f.action === 'created' || f.action === 'updated' || f.action === 'removed')
+      .map((f) => f.path);
+    return {
+      ...base,
+      status: changedPaths.length > 0 ? ('refreshed' as const) : ('unchanged' as const),
+      changedPaths,
+    };
+  });
+}
+
+/**
+ * Interactive uninstaller — the inverse of `runInstallerWithOptions`.
+ * Asks global-vs-local first (unless `--location`/`--yes` is given),
+ * then sweeps every agent target (or the `--target` subset) and prints
+ * one block per agent so the user sees exactly which providers it hit.
+ *
+ * Removes only what install wrote (MCP server entry, instructions
+ * block, permissions) — never the `.codegraph/` index, which `codegraph
+ * uninit` owns.
+ */
+export async function runUninstaller(opts: RunUninstallerOptions): Promise<void> {
+  const clack = await importESM('@clack/prompts');
+
+  clack.intro(`CodeGraph v${getVersion()} — uninstall`);
+
+  const useDefaults = opts.yes === true;
+
+  // Step 1: which location — asked FIRST, the one decision the user
+  // must make. Global sweeps ~/.claude, ~/.codex, etc.; local sweeps
+  // the configs in this project directory.
+  let location: Location;
+  if (opts.location) {
+    location = opts.location;
+  } else if (useDefaults) {
+    location = 'global';
+  } else {
+    const sel = await clack.select({
+      message: 'Remove CodeGraph from all your projects, or just this one?',
+      options: [
+        { value: 'global' as const, label: 'All projects (global)', hint: '~/.claude, ~/.cursor, ~/.codex, ~/.config/opencode, ~/.hermes, ~/.gemini, ~/.kiro, ~/.copilot, ~/.config/github-copilot, ~/.bob, ~/.factory, ~/.codeium/windsurf, ~/.qwen, ~/.dsh, ~/.grok, ~/.kimi-code, ~/.qoder, ~/.pi' },
+        { value: 'local'  as const, label: 'Just this project (local)', hint: './.claude, ./.cursor, ./.vscode, ./opencode.jsonc, ./.gemini, ./.kiro, ./.bob, ./.factory, ./.qwen, ./.grok, ./.kimi-code, ./.qoder, ./.pi' },
+      ],
+      initialValue: 'global' as const,
+    });
+    if (clack.isCancel(sel)) {
+      clack.cancel('Uninstall cancelled.');
+      process.exit(0);
+    }
+    location = sel;
+  }
+
+  // Step 2: which agents. Default is every agent, so the user doesn't
+  // have to remember where they installed it — unconfigured agents are
+  // reported as "nothing to remove" and left untouched. An explicit
+  // --target subsets this.
+  let targets: AgentTarget[];
+  if (opts.target !== undefined) {
+    targets = resolveTargetFlag(opts.target, location);
+  } else {
+    targets = [...ALL_TARGETS];
+  }
+  if (targets.length === 0) {
+    clack.outro('No agent targets selected — nothing to do.');
+    return;
+  }
+
+  // Step 3: sweep + per-agent feedback.
+  const reports = uninstallTargets(targets, location);
+  const removed = reports.filter((r) => r.status === 'removed');
+
+  for (const r of reports) {
+    if (r.status === 'removed') {
+      for (const p of r.removedPaths) {
+        clack.log.success(`${r.displayName}: removed ${tildify(p)}`);
+      }
+    } else if (r.status === 'not-configured') {
+      clack.log.info(r.notes.length > 0 ? `${r.displayName}: nothing removed` : `${r.displayName}: not configured — nothing to remove`);
+    } else {
+      clack.log.info(`${r.displayName}: skipped — ${r.notes[0] ?? 'unsupported location'}`);
+      continue;
+    }
+    // What a target couldn't remove on its own (e.g. a Codex entry inside
+    // an inline table, #2562).
+    for (const note of r.notes) clack.log.warn(`${r.displayName}: ${note}`);
+  }
+
+  // Step 4: for local uninstall, the index dir is separate — point at
+  // `uninit` so the user knows it's still there (and how to remove it).
+  const indexDir = location === 'local' ? getCodeGraphDir(process.cwd()) : null;
+  if (indexDir && fs.existsSync(indexDir)) {
+    clack.log.info(`The ${path.basename(indexDir)}/ index for this project is still here. Run \`codegraph uninit\` to delete it.`);
+  }
+
+  // Step 4b: the CLI binary itself (global uninstall only — a project-scoped
+  // uninstall must not touch the machine-wide install). Before this step,
+  // `codegraph uninstall` removed agent configs but left every installed
+  // binary — bundle AND npm global — so `codegraph` still resolved afterward
+  // (the #1071 shadow, uninstall edition). Plan every install present on the
+  // machine, confirm, then remove them all. Skippable with --keep-cli.
+  let cliRemoved = false;
+  if (location === 'global' && opts.keepCli !== true && opts.cliFilename) {
+    const { planBinaryRemoval, executeBinaryRemoval, defaultProbes } =
+      await import('../upgrade/remove-binary');
+    const plan = planBinaryRemoval(defaultProbes(opts.cliFilename));
+
+    if (plan.sourceRoot) {
+      clack.log.info(`Running from a source checkout (${tildify(plan.sourceRoot)}) — leaving it untouched.`);
+    }
+    if (plan.summary.length > 0) {
+      let removeBinaries = useDefaults;
+      if (!useDefaults) {
+        const sel = await clack.confirm({
+          message: `Also remove the CodeGraph CLI from this machine?\n${plan.summary.map((s) => `     - ${s}`).join('\n')}`,
+          initialValue: true,
+        });
+        if (clack.isCancel(sel)) {
+          clack.cancel('Uninstall cancelled.');
+          process.exit(0);
+        }
+        removeBinaries = sel;
+      }
+      if (removeBinaries) {
+        const result = executeBinaryRemoval(plan);
+        for (const p of result.removed) clack.log.success(`Removed ${tildify(p)}`);
+        if (result.npm === 'removed') {
+          clack.log.success('Removed the npm global package (npm uninstall -g).');
+        } else if (result.npm === 'failed') {
+          clack.log.warn('npm uninstall failed — run `npm uninstall -g @colbymchenry/codegraph` yourself (EACCES usually means it needs sudo).');
+        }
+        for (const p of result.leftovers) {
+          clack.log.warn(`Could not remove ${tildify(p)} — delete it manually${process.platform === 'win32' ? ' after this window closes' : ''}.`);
+        }
+        cliRemoved = result.removed.length > 0 || result.npm === 'removed';
+        if (cliRemoved && process.platform === 'win32') {
+          clack.log.info('If your PATH still lists a codegraph bin directory, remove that entry from your user PATH.');
+        }
+      } else {
+        clack.log.info('Kept the CLI. Remove it later with `codegraph uninstall` or `npm uninstall -g @colbymchenry/codegraph`.');
       }
     }
   }
-  return false;
+
+  // Telemetry churn signal (agent IDs only) — flush now, since after an
+  // uninstall there is usually no "next run" to deliver it.
+  if (removed.length > 0) {
+    getTelemetry().recordLifecycle('uninstall', { targets: removed.map((r) => r.id) });
+    await getTelemetry().flushNow();
+  }
+
+  // Step 5: summary.
+  const cliNote = cliRemoved ? ' The CLI is removed too — this was its last run.' : '';
+  if (removed.length > 0) {
+    const names = removed.map((r) => r.displayName).join(', ');
+    clack.outro(
+      `Removed CodeGraph from ${removed.length} agent${removed.length > 1 ? 's' : ''}: ${names}. ` +
+      `Restart ${removed.length > 1 ? 'them' : 'it'} to apply.` + cliNote,
+    );
+  } else if (cliRemoved) {
+    clack.outro(`No ${location} agent had CodeGraph configured.` + cliNote);
+  } else {
+    clack.outro(`CodeGraph was not configured in any ${location} agent — nothing to remove.`);
+  }
 }
 
 /**
@@ -292,11 +671,10 @@ async function resolveTargets(
     options: ALL_TARGETS.map((t) => {
       const det = detected.find(({ target }) => target.id === t.id)!.detection;
       const flag = det.installed ? '(detected)' : '(not found)';
-      const supportsHere = t.supportsLocation(location);
-      const support = supportsHere ? '' : ` — no ${location} support, will skip`;
+      const globalOnly = !t.supportsLocation('local') ? ' — global only' : '';
       return {
         value: t.id,
-        label: `${t.displayName} ${flag}${support}`,
+        label: `${t.displayName} ${flag}${globalOnly}`,
       };
     }),
     initialValues: initial,
@@ -313,46 +691,81 @@ async function resolveTargets(
     .filter((t): t is AgentTarget => t !== undefined);
 }
 
+
 /**
- * Initialize CodeGraph in the current project (for local installs).
- * Unchanged from the pre-refactor version — agent-agnostic by nature.
+ * When the live file watcher will be disabled for this project (e.g. WSL2
+ * /mnt drives, or CODEGRAPH_NO_WATCH), the index would silently go stale.
+ * Explain that, and offer to keep it fresh automatically via git hooks
+ * (commit / pull / checkout) instead of manual `codegraph sync`.
+ *
+ * No-op on environments where the watcher runs normally, so it's safe to
+ * call unconditionally after init.
  */
-async function initializeLocalProject(clack: typeof import('@clack/prompts')): Promise<void> {
-  const projectPath = process.cwd();
+export async function offerWatchFallback(
+  clack: typeof import('@clack/prompts'),
+  projectPath: string,
+  opts: { yes?: boolean } = {},
+): Promise<void> {
+  const reason = watchDisabledReason(projectPath);
+  if (!reason) return; // Watcher runs normally — nothing to set up.
 
-  let CodeGraph: typeof import('../index').default;
-  try {
-    CodeGraph = (await import('../index')).default;
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    clack.log.error(`Could not load native modules: ${msg}`);
-    clack.log.info('Skipping project initialization. Run "codegraph init -i" later.');
+  clack.log.warn(`Live file watching is disabled here — ${reason}.`);
+  clack.log.info('Until you re-sync, the CodeGraph index stays frozen — it will not pick up edits on its own.');
+
+  // No git repo → the commit-hook path doesn't apply; point at manual sync.
+  if (!isGitRepo(projectPath)) {
+    clack.log.info('Run `codegraph sync` after changing files to refresh the index.');
     return;
   }
 
-  if (CodeGraph.isInitialized(projectPath)) {
-    clack.log.info('CodeGraph already initialized in this project');
+  // Already wired up on a previous run — confirm and move on without nagging.
+  if (isSyncHookInstalled(projectPath)) {
+    clack.log.info('Git sync hooks are already installed — the index refreshes after commit / pull / checkout.');
     return;
   }
 
-  const cg = await CodeGraph.init(projectPath);
-  clack.log.success('Created .codegraph/ directory');
-
-  const { createShimmerProgress } = await import('../ui/shimmer-progress');
-  process.stdout.write(`\x1b[2m│\x1b[0m\n`);
-  const progress = createShimmerProgress();
-
-  const result = await cg.indexAll({
-    onProgress: progress.onProgress,
-  });
-
-  await progress.stop();
-
-  if (result.filesErrored > 0) {
-    clack.log.success(`Indexed ${formatNumber(result.filesIndexed)} files (${formatNumber(result.filesErrored)} failed, ${formatNumber(result.nodesCreated)} symbols)`);
+  let choice: 'hook' | 'manual';
+  if (opts.yes) {
+    choice = 'hook';
   } else {
-    clack.log.success(`Indexed ${formatNumber(result.filesIndexed)} files (${formatNumber(result.nodesCreated)} symbols)`);
+    const sel = await clack.select({
+      message: 'How should CodeGraph keep its index fresh?',
+      options: [
+        { value: 'hook' as const, label: 'Sync on git commit / pull / checkout', hint: 'installs git hooks (recommended)' },
+        { value: 'manual' as const, label: 'I\'ll run `codegraph sync` myself', hint: 'fully manual' },
+      ],
+      initialValue: 'hook' as const,
+    });
+    if (clack.isCancel(sel)) {
+      clack.log.info('Skipped — run `codegraph sync` after changes to refresh the index.');
+      return;
+    }
+    choice = sel;
   }
 
-  cg.close();
+  if (choice === 'manual') {
+    clack.log.info('Run `codegraph sync` after changing files to refresh the index.');
+    return;
+  }
+
+  const result = installGitSyncHook(projectPath);
+  if (result.installed.length > 0) {
+    clack.log.success(
+      `Installed git ${result.installed.join(', ')} hook${result.installed.length > 1 ? 's' : ''} — ` +
+      'the index refreshes in the background after each.',
+    );
+    clack.log.info('Run `codegraph sync` anytime to refresh immediately.');
+  } else {
+    clack.log.warn(
+      `Could not install git hooks${result.skipped ? ` (${result.skipped})` : ''}. ` +
+      'Run `codegraph sync` after changes instead.',
+    );
+  }
+  if (result.unsupported && result.unsupported.length > 0) {
+    clack.log.warn(
+      `Left your ${result.unsupported.join(', ')} hook${result.unsupported.length > 1 ? 's' : ''} unchanged — ` +
+      `${result.unsupported.length > 1 ? 'they are' : 'it is'} not a shell script. ` +
+      `Add \`codegraph sync ${projectPath}\` to ${result.unsupported.length > 1 ? 'them' : 'it'} to refresh the index there too.`,
+    );
+  }
 }
