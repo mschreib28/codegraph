@@ -7,6 +7,9 @@
  * other TypeScript projects where the previous ESLint-based path silently
  * produced zero metrics on flat-config v9.
  *
+ * Grammars are the same web-tree-sitter WASM grammars the extractor loads, via
+ * `extraction/grammars`; only the languages present in the batch are loaded.
+ *
  * Cyclomatic complexity = 1 + sum of decision points inside the function body,
  * stopping at nested function boundaries (so nested closures get their own
  * count rather than inflating the outer function's number).
@@ -34,6 +37,26 @@ interface LanguageRule {
    * we want to keep the symbol anonymous everywhere (rare).
    */
   nameField: string | null;
+  /**
+   * When the name field is absent, the first direct named child of one of
+   * these types is the name (Kotlin's and Dart's grammars give no field).
+   */
+  nameChildTypes?: Set<string>;
+  /** Function nodes that never carry a name (a C++ lambda's declarator is its parameters). */
+  unnamedNodes?: Set<string>;
+  /**
+   * An unnamed function assigned where its parent names it (`const f = () =>`,
+   * a class field): parent node type -> the parent's field holding the name.
+   */
+  nameFromParent?: Record<string, string>;
+  /** Name read by hand, for grammars where it sits in a child node (Pascal). */
+  nameOf?: (node: TSNode) => string | null;
+  /**
+   * Grammars that put a function's body beside its signature rather than in
+   * it (Dart): the body node of type `body` that follows a signature, or the
+   * signature's wrapper, is walked as part of that function.
+   */
+  siblingBody?: { body: string; wrappers: Set<string> };
 }
 
 const LANGUAGE_RULES: Partial<Record<Language, LanguageRule>> = {
@@ -118,6 +141,7 @@ const LANGUAGE_RULES: Partial<Record<Language, LanguageRule>> = {
   cpp: {
     ...cLikeRules(),
     functionNodes: new Set(['function_definition', 'lambda_expression']),
+    unnamedNodes: new Set(['lambda_expression']),
   },
 
   csharp: {
@@ -132,6 +156,7 @@ const LANGUAGE_RULES: Partial<Record<Language, LanguageRule>> = {
       'if_statement',
       'for_statement',
       'for_each_statement',
+      'foreach_statement',
       'while_statement',
       'do_statement',
       'switch_section',
@@ -224,52 +249,56 @@ const LANGUAGE_RULES: Partial<Record<Language, LanguageRule>> = {
       operators: new Set(['&&', '||']),
     },
     nameField: 'name',
+    nameChildTypes: new Set(['simple_identifier']),
   },
 
   dart: {
-    functionNodes: new Set([
-      'function_signature',
-      'method_signature',
-      'function_expression',
-      'function_declaration',
-    ]),
+    // A Dart function is a signature followed by a sibling function_body (a
+    // method wraps its signature in method_signature); a closure keeps its
+    // body inside function_expression.
+    functionNodes: new Set(['function_signature', 'function_expression']),
     decisionNodes: new Set([
       'if_statement',
       'for_statement',
       'while_statement',
       'do_statement',
+      'switch_statement_case',
       'switch_case',
-      'switch_default',
       'catch_clause',
       'conditional_expression',
     ]),
     binaryOps: {
-      nodeTypes: new Set(['binary_expression', 'logical_and_expression', 'logical_or_expression']),
-      operators: new Set(['&&', '||']),
+      nodeTypes: new Set(['logical_and_expression', 'logical_or_expression', 'if_null_expression']),
+      operators: new Set(['&&', '||', '??']),
     },
     nameField: 'name',
+    nameChildTypes: new Set(['identifier']),
+    siblingBody: { body: 'function_body', wrappers: new Set(['method_signature']) },
   },
 
   pascal: {
-    functionNodes: new Set([
-      'function_declaration',
-      'procedure_declaration',
-      'method_implementation',
-      'function',
-      'procedure',
-    ]),
+    // tree-sitter-pascal: a routine with a body is defProc (its heading is a
+    // declProc child holding the name); anonymous methods are lambda.
+    functionNodes: new Set(['defProc', 'lambda']),
     decisionNodes: new Set([
-      'if_statement',
-      'for_statement',
-      'while_statement',
-      'repeat_statement',
-      'case_item',
+      'if',
+      'ifElse',
+      'for',
+      'foreach',
+      'while',
+      'repeat',
+      'caseCase',
+      'exceptionHandler',
     ]),
     binaryOps: {
-      nodeTypes: new Set(['binary_expression']),
+      nodeTypes: new Set(['exprBinary']),
       operators: new Set(['and', 'or']),
     },
-    nameField: 'name',
+    nameField: null,
+    nameOf: (node) => {
+      const heading = node.namedChildren.find((c) => c?.type === 'declProc');
+      return heading?.childForFieldName('name')?.text || null;
+    },
   },
 };
 
@@ -299,6 +328,13 @@ function jsLikeRules(): LanguageRule {
       operators: new Set(['&&', '||', '??']),
     },
     nameField: 'name',
+    // The graph names these functions after their variable or field, so the
+    // metric links to that node.
+    nameFromParent: {
+      variable_declarator: 'name',
+      public_field_definition: 'name',
+      field_definition: 'property',
+    },
   };
 }
 
@@ -330,9 +366,19 @@ interface FunctionEntry {
 }
 
 function getFunctionName(node: TSNode, rule: LanguageRule): string | null {
-  if (!rule.nameField) return null;
-  const named = node.childForFieldName(rule.nameField);
-  if (!named) return null;
+  if (rule.unnamedNodes?.has(node.type)) return null;
+  if (rule.nameOf) return rule.nameOf(node);
+  const named = rule.nameField ? node.childForFieldName(rule.nameField) : null;
+  if (!named && rule.nameFromParent && node.parent) {
+    const field = rule.nameFromParent[node.parent.type];
+    const name = field ? node.parent.childForFieldName(field) : null;
+    if (name) return name.text || null;
+  }
+  if (!named) {
+    if (!rule.nameChildTypes) return null;
+    const child = node.namedChildren.find((c) => c !== null && rule.nameChildTypes!.has(c.type));
+    return child?.text || null;
+  }
   // C/C++ name lives nested inside the declarator subtree — descend until we hit
   // an identifier, otherwise return the whole declarator text as a fallback.
   if (rule.nameField === 'declarator') {
@@ -341,6 +387,25 @@ function getFunctionName(node: TSNode, rule: LanguageRule): string | null {
     return named.text || null;
   }
   return named.text || null;
+}
+
+/** Longest operator any rule lists (`and`, `xor`): a longer child is an operand. */
+const MAX_OPERATOR_LENGTH = 3;
+
+/**
+ * How many of a binary node's direct children are counted operators. Grammars
+ * differ in where the operator sits: an `operator` field (JS, Go), an
+ * anonymous token (Kotlin, Swift), a named token node (Dart's
+ * logical_and_operator, Pascal's kAnd), so every short direct child is
+ * checked. Case-insensitive for Pascal's `AND`.
+ */
+function countOperators(node: TSNode, operators: Set<string>): number {
+  let count = 0;
+  for (const child of node.children) {
+    if (!child || child.endIndex - child.startIndex > MAX_OPERATOR_LENGTH) continue;
+    if (operators.has(child.text.toLowerCase())) count++;
+  }
+  return count;
 }
 
 function findFirstIdentifier(node: TSNode): TSNode | null {
@@ -369,39 +434,62 @@ function analyzeFile(
 
   const tree = parser.parse(content);
   if (!tree) return [];
+  try {
+    return walkTree(tree.rootNode, rule, filePath, language, computedAt);
+  } finally {
+    // Trees live in WASM memory: free each one, or a large project's run
+    // grows the heap by every file it parsed.
+    tree.delete();
+  }
+}
 
+function walkTree(
+  root: TSNode,
+  rule: LanguageRule,
+  filePath: string,
+  language: Language,
+  computedAt: number
+): ComplexityRecord[] {
   const records: ComplexityRecord[] = [];
   const stack: FunctionEntry[] = [];
 
+  // Dart bodies already walked as part of the signature before them.
+  const consumed = new Set<number>();
+
   function walk(node: TSNode): void {
-    const isFunction = rule!.functionNodes.has(node.type);
+    const isFunction = rule.functionNodes.has(node.type);
 
     if (isFunction) {
-      stack.push({ node, rule: rule!, count: 1 });
+      stack.push({ node, rule, count: 1 });
     } else if (stack.length > 0) {
       const top = stack[stack.length - 1]!;
-      if (rule!.decisionNodes.has(node.type)) {
+      if (rule.decisionNodes.has(node.type)) {
         top.count += 1;
-      } else if (rule!.binaryOps.nodeTypes.has(node.type)) {
-        const opNode = node.childForFieldName('operator');
-        const op = opNode?.text;
-        if (op && rule!.binaryOps.operators.has(op)) {
-          top.count += 1;
-        }
+      } else if (rule.binaryOps.nodeTypes.has(node.type)) {
+        top.count += countOperators(node, rule.binaryOps.operators);
       }
     }
 
     for (const child of node.namedChildren) {
-      if (!child) continue;
+      if (!child || consumed.has(child.id)) continue;
       walk(child);
     }
 
     if (isFunction) {
+      if (rule.siblingBody) {
+        const anchor = node.parent && rule.siblingBody.wrappers.has(node.parent.type) ? node.parent : node;
+        const body = anchor.nextNamedSibling;
+        if (body && body.type === rule.siblingBody.body) {
+          consumed.add(body.id);
+          walk(body);
+        }
+      }
       const entry = stack.pop()!;
       records.push({
         filePath,
         symbolName: getFunctionName(entry.node, entry.rule),
         startLine: entry.node.startPosition.row + 1,
+        startColumn: entry.node.startPosition.column,
         language,
         tool: 'native',
         metric: 'cyclomatic',
@@ -411,7 +499,7 @@ function analyzeFile(
     }
   }
 
-  walk(tree.rootNode);
+  walk(root);
   return records;
 }
 
@@ -428,7 +516,7 @@ export function createNativeAnalyzer(): LanguageAnalyzer {
       await initGrammars();
       const filesByLanguage = new Map<Language, string[]>();
       for (const file of ctx.files) {
-        const lang = detectLanguage(file);
+        const lang = ctx.fileLanguages?.get(file) ?? detectLanguage(file);
         if (!LANGUAGE_RULES[lang]) continue;
         let bucket = filesByLanguage.get(lang);
         if (!bucket) { bucket = []; filesByLanguage.set(lang, bucket); }
