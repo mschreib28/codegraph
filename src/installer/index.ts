@@ -86,9 +86,17 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
   // --yes implies all defaults; explicit flags still win.
   const useDefaults = opts.yes === true;
 
-  // Step 1: install codegraph globally on PATH (always offered;
-  // matches existing behavior). Skipped when --yes (assume present).
-  if (!useDefaults) {
+  // Step 1: make sure a lasting `codegraph` executable is on PATH. The
+  // agent configs we write launch `codegraph serve --mcp`, so a config
+  // without the executable is a broken install. Under --yes we accept the
+  // default answer (install globally) when it's missing.
+  let serverOnPath = hasLastingCodegraphOnPath();
+  if (useDefaults) {
+    if (!serverOnPath) {
+      installGlobally(clack);
+      serverOnPath = hasLastingCodegraphOnPath();
+    }
+  } else {
     const shouldInstallGlobally = await clack.confirm({
       message: 'Install codegraph globally? (Required for MCP server)',
       initialValue: true,
@@ -98,15 +106,8 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
       process.exit(0);
     }
     if (shouldInstallGlobally) {
-      const s = clack.spinner();
-      s.start('Installing codegraph globally...');
-      try {
-        execSync('npm install -g @mschreib28/codegraph', { stdio: 'pipe' });
-        s.stop('Installed codegraph globally');
-      } catch {
-        s.stop('Could not install globally (permission denied)');
-        clack.log.warn('Try: sudo npm install -g @mschreib28/codegraph');
-      }
+      installGlobally(clack);
+      serverOnPath = hasLastingCodegraphOnPath();
     } else {
       clack.log.info('Skipped global install — MCP server may not work without it');
     }
@@ -190,10 +191,50 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
     clack.note('cd your-project\ncodegraph init -i', 'Quick start');
   }
 
+  if (targets.length > 0 && !serverOnPath) {
+    clack.log.error(
+      'The `codegraph` command is not on your PATH, so your agents cannot start the MCP server.\n' +
+      'Install it with: npm install -g @mschreib28/codegraph',
+    );
+    process.exitCode = 1;
+    clack.outro('Agent configs written, but the CodeGraph server is not installed.');
+    return;
+  }
+
   const finalNote = targets.length > 0
     ? `Done! Restart your agent${targets.length > 1 ? 's' : ''} to use CodeGraph.`
     : 'Done!';
   clack.outro(finalNote);
+}
+
+function installGlobally(clack: typeof import('@clack/prompts')): void {
+  const s = clack.spinner();
+  s.start('Installing codegraph globally...');
+  try {
+    execSync('npm install -g @mschreib28/codegraph', { stdio: 'pipe' });
+    s.stop('Installed codegraph globally');
+  } catch {
+    s.stop('Could not install globally (permission denied)');
+    clack.log.warn('Try: sudo npm install -g @mschreib28/codegraph');
+  }
+}
+
+/**
+ * True when `codegraph` resolves on PATH to something that outlives this
+ * process. A copy inside npx's temporary cache (`_npx`) doesn't count:
+ * it disappears once `npx ... install` exits.
+ */
+export function hasLastingCodegraphOnPath(): boolean {
+  try {
+    const cmd = process.platform === 'win32' ? 'where codegraph' : 'command -v codegraph';
+    const out = execSync(cmd, { stdio: ['ignore', 'pipe', 'ignore'] }).toString();
+    return out
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .some((l) => l.length > 0 && !/[\\/]_npx[\\/]/.test(l));
+  } catch {
+    return false;
+  }
 }
 
 /**

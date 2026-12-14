@@ -973,6 +973,8 @@ export class ExtractionOrchestrator {
   private detectFileChanges(opts?: { deleteRemoved?: boolean }): {
     toIndex: string[];
     toRemove: string[];
+    addedPaths: string[];
+    modifiedPaths: string[];
     added: number;
     modified: number;
     removed: number;
@@ -980,7 +982,11 @@ export class ExtractionOrchestrator {
   } {
     const toIndex: string[] = [];
     const toRemove: string[] = [];
-    let added = 0, modified = 0, removed = 0, checked = 0;
+    const addedPaths: string[] = [];
+    const modifiedPaths: string[] = [];
+    let removed = 0, checked = 0;
+    const markAdded = (fp: string) => { toIndex.push(fp); addedPaths.push(fp); };
+    const markModified = (fp: string) => { toIndex.push(fp); modifiedPaths.push(fp); };
 
     const gitChanges = getGitChangedFiles(this.rootDir, this.config);
 
@@ -1000,14 +1006,11 @@ export class ExtractionOrchestrator {
         const file = this.readAndHash(filePath);
         if (!file) continue;
         const tracked = this.queries.getFileByPath(filePath);
-        if (!tracked) { toIndex.push(filePath); added++; }
-        else if (tracked.contentHash !== file.hash) { toIndex.push(filePath); modified++; }
+        if (!tracked) markAdded(filePath);
+        else if (tracked.contentHash !== file.hash) markModified(filePath);
       }
 
-      for (const filePath of gitChanges.added) {
-        toIndex.push(filePath);
-        added++;
-      }
+      for (const filePath of gitChanges.added) markAdded(filePath);
     } else {
       const currentFiles = new Set(scanDirectory(this.rootDir, this.config));
       checked = currentFiles.size;
@@ -1027,12 +1030,15 @@ export class ExtractionOrchestrator {
         const file = this.readAndHash(filePath);
         if (!file) continue;
         const tracked = trackedMap.get(filePath);
-        if (!tracked) { toIndex.push(filePath); added++; }
-        else if (tracked.contentHash !== file.hash) { toIndex.push(filePath); modified++; }
+        if (!tracked) markAdded(filePath);
+        else if (tracked.contentHash !== file.hash) markModified(filePath);
       }
     }
 
-    return { toIndex, toRemove, added, modified, removed, checked };
+    return {
+      toIndex, toRemove, addedPaths, modifiedPaths,
+      added: addedPaths.length, modified: modifiedPaths.length, removed, checked,
+    };
   }
 
   /**
@@ -1083,30 +1089,7 @@ export class ExtractionOrchestrator {
    */
   getChangedFiles(): { added: string[]; modified: string[]; removed: string[] } {
     const changes = this.detectFileChanges();
-    // Classify toIndex into added vs modified
-    const added: string[] = [];
-    const modified: string[] = [];
-
-    const gitChanges = getGitChangedFiles(this.rootDir, this.config);
-    if (gitChanges) {
-      const addedSet = new Set(gitChanges.added);
-      for (const fp of changes.toIndex) {
-        if (addedSet.has(fp)) added.push(fp);
-        else {
-          const tracked = this.queries.getFileByPath(fp);
-          if (!tracked) added.push(fp);
-          else modified.push(fp);
-        }
-      }
-    } else {
-      for (const fp of changes.toIndex) {
-        const tracked = this.queries.getFileByPath(fp);
-        if (!tracked) added.push(fp);
-        else modified.push(fp);
-      }
-    }
-
-    return { added, modified, removed: changes.toRemove };
+    return { added: changes.addedPaths, modified: changes.modifiedPaths, removed: changes.toRemove };
   }
 }
 

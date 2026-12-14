@@ -134,7 +134,7 @@ The installer will:
 ```bash
 codegraph install --yes                              # auto-detect agents, install global
 codegraph install --target=cursor,claude --yes       # explicit target list
-codegraph install --target=auto --location=local     # detected agents, project-local
+codegraph install --target=auto --location=local --yes  # detected agents, project-local
 codegraph install --print-config codex               # print snippet, no file writes
 ```
 

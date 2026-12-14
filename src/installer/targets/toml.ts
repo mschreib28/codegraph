@@ -11,9 +11,10 @@
  * preserved verbatim, byte-for-byte.
  *
  * Limitations (acceptable for our narrow use):
- *   - Only handles top-level table headers; not array-of-tables or
- *     subtables nested inside `[mcp_servers]` itself (we always write
- *     the full dotted key `[mcp_servers.codegraph]`).
+ *   - Finds our table by its full dotted key in any valid spelling
+ *     (whitespace, quoted segments). Any following `[...]` or `[[...]]`
+ *     header ends the block. Keys written as inline tables under
+ *     `[mcp_servers]` are not detected.
  *   - Doesn't validate sibling TOML — if the file is malformed
  *     elsewhere, our injection won't fix it but won't make it worse.
  *   - Quotes string values with double quotes; escapes `\` and `"`.
@@ -66,10 +67,9 @@ export function upsertTomlTable(
   header: string,
   block: string,
 ): { content: string; action: 'inserted' | 'replaced' | 'unchanged' } {
-  const headerLine = `[${header}]`;
-  const headerIdx = findHeaderIndex(fileContent, headerLine);
+  const found = findTableBlock(fileContent, header);
 
-  if (headerIdx === -1) {
+  if (!found) {
     // Insert at end with separating blank line if there's existing content.
     const trimmed = fileContent.trimEnd();
     const sep = trimmed.length > 0 ? '\n\n' : '';
@@ -79,8 +79,7 @@ export function upsertTomlTable(
     };
   }
 
-  // Find the end of this block: next `[...]` header (at line start) or EOF.
-  const blockEnd = findNextTableHeader(fileContent, headerIdx + headerLine.length);
+  const { start: headerIdx, end: blockEnd } = found;
   const existingBlock = fileContent.substring(headerIdx, blockEnd).replace(/\n+$/, '');
 
   if (existingBlock === block) {
@@ -109,11 +108,10 @@ export function removeTomlTable(
   fileContent: string,
   header: string,
 ): { content: string; action: 'removed' | 'not-found' } {
-  const headerLine = `[${header}]`;
-  const headerIdx = findHeaderIndex(fileContent, headerLine);
-  if (headerIdx === -1) return { content: fileContent, action: 'not-found' };
+  const found = findTableBlock(fileContent, header);
+  if (!found) return { content: fileContent, action: 'not-found' };
 
-  const blockEnd = findNextTableHeader(fileContent, headerIdx + headerLine.length);
+  const { start: headerIdx, end: blockEnd } = found;
   const before = fileContent.substring(0, headerIdx).replace(/\n+$/, '');
   const after = fileContent.substring(blockEnd).replace(/^\n+/, '');
   const joined = before + (before && after ? '\n\n' : '') + after;
@@ -121,34 +119,62 @@ export function removeTomlTable(
 }
 
 /**
- * Locate the byte index of a header line (`[foo.bar]`) when it
- * appears at the start of a line. Returns -1 if not found.
+ * A line that is a TOML table header: `[a.b]` or array-of-tables
+ * `[[a.b]]`, with optional surrounding whitespace and trailing comment.
+ * Requiring the whole line to be a header keeps lines inside multi-line
+ * array values (e.g. `  "x",`) from matching.
  */
-function findHeaderIndex(content: string, headerLine: string): number {
-  // Search BOL or right after a newline.
-  if (content.startsWith(headerLine)) return 0;
-  const needle = '\n' + headerLine;
-  const idx = content.indexOf(needle);
-  return idx === -1 ? -1 : idx + 1;
+const ANY_HEADER_LINE = /^[ \t]*\[\[?[^\[\]\n]+\]\]?[ \t]*(#.*)?$/;
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /**
- * Find the byte index of the next top-level `[...]` table header
- * (excluding array-of-tables `[[...]]`) starting from `from`, or
- * return content length when none.
+ * Regex for one specific `[dotted.key]` table header line, accepting any
+ * valid TOML spelling: whitespace around brackets and dots, and bare or
+ * quoted key segments (`[ mcp_servers . "codegraph" ]`).
  */
-function findNextTableHeader(content: string, from: number): number {
-  // Look for "\n[" but skip "\n[[" (array of tables).
-  let i = from;
-  while (i < content.length) {
-    const nlIdx = content.indexOf('\n[', i);
-    if (nlIdx === -1) return content.length;
-    if (content[nlIdx + 2] === '[') {
-      // [[...]] — keep searching past it.
-      i = nlIdx + 2;
-      continue;
-    }
-    return nlIdx + 1;
+function headerLineRegex(header: string): RegExp {
+  const segs = header.split('.').map((seg) => {
+    const e = escapeRegExp(seg);
+    return `(?:${e}|"${e}"|'${e}')`;
+  });
+  const body = segs.join('[ \\t]*\\.[ \\t]*');
+  return new RegExp(`^[ \\t]*\\[[ \\t]*${body}[ \\t]*\\][ \\t]*(#.*)?$`);
+}
+
+/** Byte offsets of the start of each line. */
+function lineStarts(content: string): number[] {
+  const starts = [0];
+  for (let i = 0; i < content.length; i++) {
+    if (content[i] === '\n') starts.push(i + 1);
   }
-  return content.length;
+  return starts;
+}
+
+function lineAt(content: string, start: number): string {
+  const nl = content.indexOf('\n', start);
+  return content.substring(start, nl === -1 ? content.length : nl).replace(/\r$/, '');
+}
+
+/**
+ * Locate the table block for `header`: `start` is the byte index of its
+ * header line, `end` the index of the next table header of any kind
+ * (including `[[...]]`, which ends the block too) or EOF. Returns null
+ * when the table is absent.
+ */
+function findTableBlock(content: string, header: string): { start: number; end: number } | null {
+  const re = headerLineRegex(header);
+  const starts = lineStarts(content);
+  for (let i = 0; i < starts.length; i++) {
+    if (!re.test(lineAt(content, starts[i]!))) continue;
+    for (let j = i + 1; j < starts.length; j++) {
+      if (ANY_HEADER_LINE.test(lineAt(content, starts[j]!))) {
+        return { start: starts[i]!, end: starts[j]! };
+      }
+    }
+    return { start: starts[i]!, end: content.length };
+  }
+  return null;
 }

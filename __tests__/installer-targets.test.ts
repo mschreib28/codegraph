@@ -29,14 +29,21 @@ function mkTmpDir(label: string): string {
 // `$HOME` (POSIX) / `$USERPROFILE` (Windows) env vars that
 // `os.homedir()` reads first. Same trick the rest of the suite uses
 // when it needs a mock home.
+// XDG_CONFIG_HOME and APPDATA are redirected too: the opencode target
+// reads them before falling back to the home dir, so leaving them set
+// would let global installs write to the developer's real config.
+const REDIRECTED_ENV = ['HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'APPDATA'] as const;
 function setHome(dir: string): { restore: () => void } {
-  const prev = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  const prev = Object.fromEntries(REDIRECTED_ENV.map((k) => [k, process.env[k]]));
   process.env.HOME = dir;
   process.env.USERPROFILE = dir;
+  process.env.XDG_CONFIG_HOME = path.join(dir, '.config');
+  process.env.APPDATA = path.join(dir, 'AppData', 'Roaming');
   return {
     restore() {
-      if (prev.HOME === undefined) delete process.env.HOME; else process.env.HOME = prev.HOME;
-      if (prev.USERPROFILE === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prev.USERPROFILE;
+      for (const k of REDIRECTED_ENV) {
+        if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k];
+      }
     },
   };
 }
@@ -317,6 +324,38 @@ describe('Installer targets — TOML serializer (Codex backbone)', () => {
     const { content } = upsertTomlTable(existing, 'mcp_servers.codegraph', block);
     expect(content.match(/\[\[foo\]\]/g)?.length).toBe(2);
     expect(content).toContain('[mcp_servers.codegraph]');
+  });
+
+  const ARRAY_AFTER = '[mcp_servers.codegraph]\ncommand = "old"\n[[other]]\nname = "keep"\n';
+
+  it('upsert stops the block at a following [[array]] header', () => {
+    const block = buildTomlTable('mcp_servers.codegraph', { command: 'codegraph', args: ['serve'] });
+    const { content, action } = upsertTomlTable(ARRAY_AFTER, 'mcp_servers.codegraph', block);
+    expect(action).toBe('replaced');
+    expect(content).toContain('[[other]]\nname = "keep"');
+    expect(content).not.toContain('command = "old"');
+  });
+
+  it('remove stops the block at a following [[array]] header', () => {
+    const { content, action } = removeTomlTable(ARRAY_AFTER, 'mcp_servers.codegraph');
+    expect(action).toBe('removed');
+    expect(content).toBe('[[other]]\nname = "keep"\n');
+  });
+
+  it('upsert finds an existing header spelled with whitespace or quoted keys', () => {
+    const block = buildTomlTable('mcp_servers.codegraph', { command: 'codegraph', args: ['serve'] });
+    for (const header of ['  [mcp_servers.codegraph]', '[ mcp_servers . "codegraph" ]  # ours', "['mcp_servers'.codegraph]"]) {
+      const { content, action } = upsertTomlTable(`${header}\ncommand = "old"\n`, 'mcp_servers.codegraph', block);
+      expect(action).toBe('replaced');
+      expect(content.match(/codegraph/g)?.length).toBe(2); // header + command, no duplicate table
+      expect(content).not.toContain('command = "old"');
+    }
+  });
+
+  it('upsert does not treat lines inside a multi-line array as headers', () => {
+    const existing = '[mcp_servers.codegraph]\nargs = [\n  "serve",\n]\n\n[keep]\nx = 1\n';
+    const { content } = removeTomlTable(existing, 'mcp_servers.codegraph');
+    expect(content).toBe('[keep]\nx = 1\n');
   });
 });
 
