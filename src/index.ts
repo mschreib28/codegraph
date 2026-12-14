@@ -3358,8 +3358,9 @@ export class CodeGraph {
    * Compute complexity metrics for the indexed files and store them in
    * `complexity_metrics`: cyclomatic complexity per function for every
    * tree-sitter language, plus fan-in / fan-out / circular for JS/TS when
-   * madge is installed. Replaces prior metrics for the analyzed scope (the
-   * whole project, or `targetPath` / `language` when given).
+   * `madge: true` is passed and madge is installed. Replaces metrics only for
+   * tools that ran, within the whole project or the given `targetPath` /
+   * `language`. Saved rows from tools that did not run are kept.
    *
    * Writes the index, so it takes the same locks as `sync`; throws
    * LockUnavailableError while another process holds the index.

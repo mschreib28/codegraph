@@ -6511,12 +6511,20 @@ export class QueryBuilder {
   }
 
   /**
+   * `start_column`, or NULL for a table an older fork build wrote: a read-only
+   * open skips ensureForkTables, so the column may not be there yet.
+   */
+  private complexityStartColumnSql(): string {
+    return this.hasSchema('complexity_metrics', 'start_column') ? 'start_column' : 'NULL AS start_column';
+  }
+
+  /**
    * Return every complexity row.
    */
   getAllComplexityMetrics(): ComplexityMetricRow[] {
     if (!this.hasSchema('complexity_metrics')) return [];
     const rows = this.db.prepare(`
-      SELECT file_path, node_id, symbol_name, start_line, start_column,
+      SELECT file_path, node_id, symbol_name, start_line, ${this.complexityStartColumnSql()},
              language, tool, metric, value, computed_at
       FROM complexity_metrics
     `).all() as ComplexityMetricDbRow[];
@@ -6529,7 +6537,7 @@ export class QueryBuilder {
   getComplexityForFile(filePath: string): ComplexityMetricRow[] {
     if (!this.hasSchema('complexity_metrics')) return [];
     const rows = this.db.prepare(`
-      SELECT file_path, node_id, symbol_name, start_line, start_column,
+      SELECT file_path, node_id, symbol_name, start_line, ${this.complexityStartColumnSql()},
              language, tool, metric, value, computed_at
       FROM complexity_metrics
       WHERE file_path = ?

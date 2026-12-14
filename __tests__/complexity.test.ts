@@ -309,6 +309,27 @@ describe('complexity_metrics schema', () => {
     db.close();
   });
 
+  it('reads metrics from a table an older fork build wrote, before any writable open upgrades it', () => {
+    // A read-only open skips ensureForkTables, so the table may lack start_column.
+    const dbPath = path.join(dir, 'old-shape.db');
+    const { db: raw } = createDatabase(dbPath);
+    raw.exec(`
+      CREATE TABLE complexity_metrics (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, file_path TEXT NOT NULL, node_id TEXT,
+        symbol_name TEXT, start_line INTEGER, language TEXT NOT NULL, tool TEXT NOT NULL,
+        metric TEXT NOT NULL, value REAL NOT NULL, computed_at INTEGER NOT NULL
+      );
+      INSERT INTO complexity_metrics (file_path, symbol_name, start_line, language, tool, metric, value, computed_at)
+        VALUES ('src/a.ts', 'fn', 1, 'typescript', 'native', 'cyclomatic', 4, 0);
+    `);
+    const q = new QueryBuilder(raw);
+    const all = q.getAllComplexityMetrics();
+    expect(all).toHaveLength(1);
+    expect(all[0]!.startColumn ?? null).toBeNull();
+    expect(q.getComplexityForFile('src/a.ts')).toHaveLength(1);
+    raw.close();
+  });
+
   it('migrates a database the fork built, whose v4/v5 were its complexity migrations', () => {
     // The fork's own schema.sql at its v5, as its initialize() wrote it: the
     // complexity table is there, upstream's v4/v5 changes are not.
