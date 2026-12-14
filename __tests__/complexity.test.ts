@@ -19,7 +19,7 @@ import * as os from 'os';
 import { CodeGraph } from '../src';
 import { DatabaseConnection, getDatabasePath } from '../src/db';
 import { QueryBuilder } from '../src/db/queries';
-import { CURRENT_SCHEMA_VERSION, getCurrentVersion, runMigrations } from '../src/db/migrations';
+import { CURRENT_SCHEMA_VERSION, ensureForkTables, getCurrentVersion, runMigrations } from '../src/db/migrations';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import { ToolHandler } from '../src/mcp/tools';
 
@@ -274,7 +274,7 @@ describe('complexity_metrics schema', () => {
     db.close();
   });
 
-  it('migrates a v17 database forward to add complexity_metrics', () => {
+  it('adds complexity_metrics to an upstream-built database on open, outside the version chain', () => {
     const dbPath = path.join(dir, 'legacy.db');
     DatabaseConnection.initialize(dbPath).close();
 
@@ -282,7 +282,6 @@ describe('complexity_metrics schema', () => {
     const { db: raw } = createDatabase(dbPath);
     raw.exec(`
       DROP TABLE complexity_metrics;
-      DELETE FROM schema_versions WHERE version >= 18;
       INSERT OR IGNORE INTO schema_versions (version, applied_at, description) VALUES (17, 0, 'legacy fixture');
     `);
     const exists = () => raw
@@ -293,10 +292,11 @@ describe('complexity_metrics schema', () => {
 
     const db = DatabaseConnection.open(dbPath);
     expect(db.getDb().prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_complexity_unique'").get()).toBeDefined();
+    // The fork never takes a schema version of its own: upstream owns the chain.
+    expect(CURRENT_SCHEMA_VERSION).toBe(17);
     expect(getCurrentVersion(db.getDb())).toBe(CURRENT_SCHEMA_VERSION);
-    // The migration again changes nothing.
-    db.getDb().exec('DELETE FROM schema_versions WHERE version >= 18');
-    runMigrations(db.getDb(), 17);
+    // Running it again changes nothing.
+    ensureForkTables(db.getDb());
     expect(getCurrentVersion(db.getDb())).toBe(CURRENT_SCHEMA_VERSION);
     db.close();
   });

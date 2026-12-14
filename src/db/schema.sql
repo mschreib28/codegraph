@@ -274,7 +274,7 @@ CREATE TABLE IF NOT EXISTS project_metadata (
 
 -- Long-format complexity store, written by `codegraph complexity`: one row per
 -- (file, optional symbol, tool, metric), so a new tool or metric needs no
--- schema change. Keep in lockstep with migration v18.
+-- schema change. Keep in lockstep with ensureForkTables (migrations.ts).
 CREATE TABLE IF NOT EXISTS complexity_metrics (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     file_path TEXT NOT NULL,

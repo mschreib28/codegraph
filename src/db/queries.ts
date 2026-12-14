@@ -4694,7 +4694,7 @@ export class QueryBuilder {
    * ON DELETE SET NULL, so deleting nodes alone leaves orphan rows behind.
    */
   deleteComplexityMetricsByFile(filePath: string): void {
-    // Before schema v18 there is no table to clean.
+    // A read-only open of a database no fork build has written yet has no table.
     if (!this.hasSchema('complexity_metrics')) return;
     if (!this.stmts.deleteComplexityMetricsByFile) {
       this.stmts.deleteComplexityMetricsByFile = this.db.prepare(

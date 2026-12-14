@@ -10,7 +10,7 @@ import { referenceNameTail, MEMBER_TAIL_SQL, MODULE_PARKED_SQL } from './referen
 /**
  * Current schema version
  */
-export const CURRENT_SCHEMA_VERSION = 18;
+export const CURRENT_SCHEMA_VERSION = 17;
 
 /**
  * Migration definition
@@ -356,15 +356,29 @@ const migrations: Migration[] = [
       }
     },
   },
-  {
-    version: 18,
-    description: 'Add complexity_metrics for codegraph complexity analysis',
-    up: (db) => {
-      // DDL plus a dedup that only has work on a database the
-      // @mschreib28/codegraph fork built before it carried the UNIQUE index
-      // (its old v4). Empty until `codegraph complexity` runs. Keep the
-      // definitions in lockstep with schema.sql.
-      db.exec(`
+];
+
+/**
+ * Fork-only tables (@mschreib28/codegraph), created idempotently on every
+ * writable open rather than through a numbered migration. Upstream owns the
+ * version chain: a fork migration numbered N collides with upstream's own N
+ * on the next sync, and a database migrated by the fork would then skip
+ * upstream's real N. Keep in lockstep with schema.sql.
+ *
+ * complexity_metrics: empty until `codegraph complexity` runs. The dedup only
+ * has work on a database the fork built before it carried the UNIQUE index.
+ * A current database costs one read of sqlite_master and takes no lock.
+ */
+export function ensureForkTables(db: SqliteDatabase): void {
+  // A plain read first: DDL takes the write lock, and opening a current
+  // index must not wait on another process that is writing (#2980).
+  const present = db
+    .prepare(
+      "SELECT COUNT(*) AS n FROM sqlite_master WHERE (type = 'table' AND name = 'complexity_metrics') OR (type = 'index' AND name = 'idx_complexity_unique')"
+    )
+    .get() as { n: number } | undefined;
+  if (present?.n === 2) return;
+  db.exec(`
         CREATE TABLE IF NOT EXISTS complexity_metrics (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           file_path TEXT NOT NULL,
@@ -394,9 +408,7 @@ const migrations: Migration[] = [
           COALESCE(start_line, -1)
         );
       `);
-    },
-  },
-];
+}
 
 /**
  * The @mschreib28/codegraph fork numbered its two complexity migrations 4 and
