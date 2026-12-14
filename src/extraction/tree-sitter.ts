@@ -23,6 +23,25 @@ import { EXTRACTORS } from './languages';
 // Re-export for backward compatibility
 export { generateNodeId } from './tree-sitter-helpers';
 
+const DART_INNER_SIGNATURE_TYPES = new Set([
+  'function_signature', 'getter_signature', 'setter_signature',
+  'constructor_signature', 'factory_constructor_signature',
+]);
+
+function extractDartMethodSignatureName(node: SyntaxNode, source: string): string | null {
+  if (node.type !== 'method_signature') return null;
+  for (let i = 0; i < node.namedChildCount; i++) {
+    const child = node.namedChild(i);
+    if (child && DART_INNER_SIGNATURE_TYPES.has(child.type)) {
+      for (let j = 0; j < child.namedChildCount; j++) {
+        const inner = child.namedChild(j);
+        if (inner?.type === 'identifier') return getNodeText(inner, source);
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Extract the name from a node based on language
  */
@@ -45,27 +64,8 @@ function extractName(node: SyntaxNode, source: string, extractor: LanguageExtrac
     return getNodeText(resolved, source);
   }
 
-  // For Dart method_signature, look inside inner signature types
-  if (node.type === 'method_signature') {
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
-      if (child && (
-        child.type === 'function_signature' ||
-        child.type === 'getter_signature' ||
-        child.type === 'setter_signature' ||
-        child.type === 'constructor_signature' ||
-        child.type === 'factory_constructor_signature'
-      )) {
-        // Find identifier inside the inner signature
-        for (let j = 0; j < child.namedChildCount; j++) {
-          const inner = child.namedChild(j);
-          if (inner?.type === 'identifier') {
-            return getNodeText(inner, source);
-          }
-        }
-      }
-    }
-  }
+  const dartName = extractDartMethodSignatureName(node, source);
+  if (dartName) return dartName;
 
   // Arrow/function expressions get their name from the parent variable_declarator,
   // not from identifiers in their body. Without this, single-expression arrow
@@ -380,12 +380,26 @@ export class TreeSitterExtractor {
   }
 
   private dispatchClassNode(node: SyntaxNode): void {
-    const cls = this.extractor!.classifyClassNode?.(node) ?? 'class';
-    if (cls === 'struct') this.extractStruct(node);
-    else if (cls === 'enum') this.extractEnum(node);
-    else if (cls === 'interface') this.extractInterface(node);
-    else if (cls === 'trait') this.extractClass(node, 'trait');
-    else this.extractClass(node);
+    this.dispatchStructuralNode(node);
+  }
+
+  private dispatchStructuralNode(node: SyntaxNode): boolean {
+    if (!this.extractor) return false;
+    const nodeType = node.type;
+
+    if (this.extractor.classTypes.includes(nodeType)) {
+      const cls = this.extractor.classifyClassNode?.(node) ?? 'class';
+      if (cls === 'struct') this.extractStruct(node);
+      else if (cls === 'enum') this.extractEnum(node);
+      else if (cls === 'interface') this.extractInterface(node);
+      else if (cls === 'trait') this.extractClass(node, 'trait');
+      else this.extractClass(node);
+      return true;
+    }
+    if (this.extractor.structTypes.includes(nodeType)) { this.extractStruct(node); return true; }
+    if (this.extractor.enumTypes.includes(nodeType)) { this.extractEnum(node); return true; }
+    if (this.extractor.interfaceTypes.includes(nodeType)) { this.extractInterface(node); return true; }
+    return false;
   }
 
   /**
@@ -880,6 +894,28 @@ export class TreeSitterExtractor {
     });
   }
 
+  private extractPhpFields(
+    node: SyntaxNode, docstring: string | undefined, visibility: Node['visibility'], isStatic: boolean
+  ): boolean {
+    const propElements = node.namedChildren.filter(c => c.type === 'property_element');
+    if (propElements.length === 0) return false;
+    const typeNode = node.namedChildren.find(
+      c => c.type !== 'visibility_modifier' && c.type !== 'static_modifier'
+        && c.type !== 'readonly_modifier' && c.type !== 'property_element'
+        && c.type !== 'var_modifier'
+    );
+    const typeText = typeNode ? getNodeText(typeNode, this.source) : undefined;
+    for (const elem of propElements) {
+      const varName = elem.namedChildren.find(c => c.type === 'variable_name');
+      const nameNode = varName?.namedChildren.find(c => c.type === 'name');
+      if (!nameNode) continue;
+      const name = getNodeText(nameNode, this.source);
+      const signature = typeText ? `${typeText} $${name}` : `$${name}`;
+      this.createNode('field', name, elem, { docstring, signature, visibility, isStatic });
+    }
+    return true;
+  }
+
   /**
    * Extract a class field declaration (e.g. Java field_declaration, C# field_declaration).
    * Extracts each declarator as a 'field' kind node inside the owning class.
@@ -891,47 +927,13 @@ export class TreeSitterExtractor {
     const visibility = this.extractor.getVisibility?.(node);
     const isStatic = this.extractor.isStatic?.(node) ?? false;
 
-    // Java field_declaration: "private final String name = value;" → variable_declarator(s) are direct children
-    // C# field_declaration: wraps in variable_declaration → variable_declarator(s)
-    let declarators = node.namedChildren.filter(
-      c => c.type === 'variable_declarator'
-    );
-    // C#: look inside variable_declaration wrapper
+    let declarators = node.namedChildren.filter(c => c.type === 'variable_declarator');
     if (declarators.length === 0) {
       const varDecl = node.namedChildren.find(c => c.type === 'variable_declaration');
-      if (varDecl) {
-        declarators = varDecl.namedChildren.filter(c => c.type === 'variable_declarator');
-      }
+      if (varDecl) declarators = varDecl.namedChildren.filter(c => c.type === 'variable_declarator');
     }
 
-    // PHP property_declaration: property_element → variable_name → name
-    if (declarators.length === 0) {
-      const propElements = node.namedChildren.filter(c => c.type === 'property_element');
-      if (propElements.length > 0) {
-        // Get type annotation if present (e.g. "string", "int", "?Foo")
-        const typeNode = node.namedChildren.find(
-          c => c.type !== 'visibility_modifier' && c.type !== 'static_modifier'
-            && c.type !== 'readonly_modifier' && c.type !== 'property_element'
-            && c.type !== 'var_modifier'
-        );
-        const typeText = typeNode ? getNodeText(typeNode, this.source) : undefined;
-
-        for (const elem of propElements) {
-          const varName = elem.namedChildren.find(c => c.type === 'variable_name');
-          const nameNode = varName?.namedChildren.find(c => c.type === 'name');
-          if (!nameNode) continue;
-          const name = getNodeText(nameNode, this.source);
-          const signature = typeText ? `${typeText} $${name}` : `$${name}`;
-          this.createNode('field', name, elem, {
-            docstring,
-            signature,
-            visibility,
-            isStatic,
-          });
-        }
-        return;
-      }
-    }
+    if (declarators.length === 0 && this.extractPhpFields(node, docstring, visibility, isStatic)) return;
 
     if (declarators.length > 0) {
       // Get field type from the type child
@@ -1034,63 +1036,9 @@ export class TreeSitterExtractor {
     // (e.g. Go: `type Foo struct { ... }` is a type_spec wrapping struct_type)
     const resolvedKind = this.extractor.resolveTypeAliasKind?.(node, this.source);
 
-    if (resolvedKind === 'struct') {
-      const structNode = this.createNode('struct', name, node, { docstring, isExported });
-      if (!structNode) return true;
-      // Visit body children for field extraction
-      this.nodeStack.push(structNode.id);
-      // Try Go-style 'type' field first, then find inner struct child (C typedef struct)
-      const typeChild = getChildByField(node, 'type')
-        || this.findChildByTypes(node, this.extractor.structTypes);
-      if (typeChild) {
-        // Extract struct embedding (e.g. Go: `type DB struct { *Head; Queryable }`)
-        this.extractInheritance(typeChild, structNode.id);
-        const body = getChildByField(typeChild, this.extractor.bodyField) || typeChild;
-        for (let i = 0; i < body.namedChildCount; i++) {
-          const child = body.namedChild(i);
-          if (child) this.visitNode(child);
-        }
-      }
-      this.nodeStack.pop();
-      return true;
-    }
-
-    if (resolvedKind === 'enum') {
-      const enumNode = this.createNode('enum', name, node, { docstring, isExported });
-      if (!enumNode) return true;
-      this.nodeStack.push(enumNode.id);
-      // Find the inner enum type child (e.g. C: typedef enum { ... } name)
-      const innerEnum = this.findChildByTypes(node, this.extractor.enumTypes);
-      if (innerEnum) {
-        this.extractInheritance(innerEnum, enumNode.id);
-        const body = this.extractor.resolveBody?.(innerEnum, this.extractor.bodyField)
-          ?? getChildByField(innerEnum, this.extractor.bodyField);
-        if (body) {
-          const memberTypes = this.extractor.enumMemberTypes;
-          for (let i = 0; i < body.namedChildCount; i++) {
-            const child = body.namedChild(i);
-            if (!child) continue;
-            if (memberTypes?.includes(child.type)) {
-              this.extractEnumMembers(child);
-            } else {
-              this.visitNode(child);
-            }
-          }
-        }
-      }
-      this.nodeStack.pop();
-      return true;
-    }
-
-    if (resolvedKind === 'interface') {
-      const kind: NodeKind = this.extractor.interfaceKind ?? 'interface';
-      const interfaceNode = this.createNode(kind, name, node, { docstring, isExported });
-      if (!interfaceNode) return true;
-      // Extract interface inheritance from the inner type node
-      const typeChild = getChildByField(node, 'type');
-      if (typeChild) this.extractInheritance(typeChild, interfaceNode.id);
-      return true;
-    }
+    if (resolvedKind === 'struct') return this.extractTypeAliasAsStruct(node, name, docstring, isExported);
+    if (resolvedKind === 'enum') return this.extractTypeAliasAsEnum(node, name, docstring, isExported);
+    if (resolvedKind === 'interface') return this.extractTypeAliasAsInterface(node, name, docstring, isExported);
 
     const typeAliasNode = this.createNode('type_alias', name, node, {
       docstring,
@@ -1107,6 +1055,62 @@ export class TreeSitterExtractor {
       }
     }
     return false;
+  }
+
+  private extractTypeAliasAsStruct(
+    node: SyntaxNode, name: string, docstring: string | undefined, isExported: boolean | undefined
+  ): true {
+    const structNode = this.createNode('struct', name, node, { docstring, isExported });
+    if (!structNode) return true;
+    this.nodeStack.push(structNode.id);
+    const typeChild = getChildByField(node, 'type')
+      || this.findChildByTypes(node, this.extractor!.structTypes);
+    if (typeChild) {
+      this.extractInheritance(typeChild, structNode.id);
+      const body = getChildByField(typeChild, this.extractor!.bodyField) || typeChild;
+      for (let i = 0; i < body.namedChildCount; i++) {
+        const child = body.namedChild(i);
+        if (child) this.visitNode(child);
+      }
+    }
+    this.nodeStack.pop();
+    return true;
+  }
+
+  private extractTypeAliasAsEnum(
+    node: SyntaxNode, name: string, docstring: string | undefined, isExported: boolean | undefined
+  ): true {
+    const enumNode = this.createNode('enum', name, node, { docstring, isExported });
+    if (!enumNode) return true;
+    this.nodeStack.push(enumNode.id);
+    const innerEnum = this.findChildByTypes(node, this.extractor!.enumTypes);
+    if (innerEnum) {
+      this.extractInheritance(innerEnum, enumNode.id);
+      const body = this.extractor!.resolveBody?.(innerEnum, this.extractor!.bodyField)
+        ?? getChildByField(innerEnum, this.extractor!.bodyField);
+      if (body) {
+        const memberTypes = this.extractor!.enumMemberTypes;
+        for (let i = 0; i < body.namedChildCount; i++) {
+          const child = body.namedChild(i);
+          if (!child) continue;
+          if (memberTypes?.includes(child.type)) this.extractEnumMembers(child);
+          else this.visitNode(child);
+        }
+      }
+    }
+    this.nodeStack.pop();
+    return true;
+  }
+
+  private extractTypeAliasAsInterface(
+    node: SyntaxNode, name: string, docstring: string | undefined, isExported: boolean | undefined
+  ): true {
+    const kind: NodeKind = this.extractor!.interfaceKind ?? 'interface';
+    const interfaceNode = this.createNode(kind, name, node, { docstring, isExported });
+    if (!interfaceNode) return true;
+    const typeChild = getChildByField(node, 'type');
+    if (typeChild) this.extractInheritance(typeChild, interfaceNode.id);
+    return true;
   }
 
   /**
@@ -1381,29 +1385,7 @@ export class TreeSitterExtractor {
         }
       }
 
-      // Extract structural nodes found inside function bodies.
-      // Each extract method visits its own children, so we return after extracting.
-      if (this.extractor!.classTypes.includes(nodeType)) {
-        const classification = this.extractor!.classifyClassNode?.(node) ?? 'class';
-        if (classification === 'struct') this.extractStruct(node);
-        else if (classification === 'enum') this.extractEnum(node);
-        else if (classification === 'interface') this.extractInterface(node);
-        else if (classification === 'trait') this.extractClass(node, 'trait');
-        else this.extractClass(node);
-        return;
-      }
-      if (this.extractor!.structTypes.includes(nodeType)) {
-        this.extractStruct(node);
-        return;
-      }
-      if (this.extractor!.enumTypes.includes(nodeType)) {
-        this.extractEnum(node);
-        return;
-      }
-      if (this.extractor!.interfaceTypes.includes(nodeType)) {
-        this.extractInterface(node);
-        return;
-      }
+      if (this.dispatchStructuralNode(node)) return;
 
       for (let i = 0; i < node.namedChildCount; i++) {
         const child = node.namedChild(i);

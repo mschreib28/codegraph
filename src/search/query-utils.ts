@@ -31,6 +31,39 @@ export const STOP_WORDS = new Set([
   'fix', 'bug', 'called',
 ]);
 
+function isDoubledEnd(s: string): boolean {
+  return s.length >= 2 && s[s.length - 1] === s[s.length - 2];
+}
+
+function baseWithUndoubled(base: string): string[] {
+  return [base, base + 'e', ...(isDoubledEnd(base) ? [base.slice(0, -1)] : [])];
+}
+
+interface StemRule { suffix: string; minLen: number; exclusive?: boolean; stems: (t: string) => string[] }
+
+const STEM_RULES: StemRule[] = [
+  // -ing: caching→cach/cache, running→run
+  { suffix: 'ing', minLen: 6, stems: t => baseWithUndoubled(t.slice(0, -3)) },
+  // -tion/-sion: eviction→evict
+  { suffix: 'tion', minLen: 6, stems: t => [t.slice(0, -3)] },
+  { suffix: 'sion', minLen: 6, stems: t => [t.slice(0, -3)] },
+  // -ment: management→manage
+  { suffix: 'ment', minLen: 7, stems: t => [t.slice(0, -4)] },
+  // Plural group (mutually exclusive): -ies before -es before -s
+  { suffix: 'ies', minLen: 5, exclusive: true, stems: t => [t.slice(0, -3) + 'y'] },
+  { suffix: 'es', minLen: 5, exclusive: true, stems: t => [t.slice(0, -2)] },
+  { suffix: 's', minLen: 5, exclusive: true, stems: t => t.endsWith('ss') ? [] : [t.slice(0, -1)] },
+  // -ed: handled→handle, carried→carry
+  { suffix: 'ed', minLen: 5, stems: t => {
+    if (t.endsWith('eed')) return [];
+    const base = [t.slice(0, -1), t.slice(0, -2)];
+    if (t.endsWith('ied') && t.length > 5) base.push(t.slice(0, -3) + 'y');
+    return base;
+  }},
+  // -er: builder→build, getter→get
+  { suffix: 'er', minLen: 5, stems: t => baseWithUndoubled(t.slice(0, -2)) },
+];
+
 /**
  * Generate stem variants of a search term by removing common English suffixes.
  * Used for FTS query expansion so "caching" also finds "cache", "eviction" finds "evict", etc.
@@ -40,55 +73,12 @@ export function getStemVariants(term: string): string[] {
   const variants = new Set<string>();
   const t = term.toLowerCase();
 
-  // -ing: caching→cach/cache, handling→handl/handle, running→run
-  if (t.endsWith('ing') && t.length > 5) {
-    const base = t.slice(0, -3);
-    variants.add(base);
-    variants.add(base + 'e');
-    if (base.length >= 2 && base[base.length - 1] === base[base.length - 2]) {
-      variants.add(base.slice(0, -1));
-    }
-  }
-
-  // -tion/-sion: eviction→evict, expression→express
-  if ((t.endsWith('tion') || t.endsWith('sion')) && t.length > 5) {
-    variants.add(t.slice(0, -3));
-  }
-
-  // -ment: management→manage
-  if (t.endsWith('ment') && t.length > 6) {
-    variants.add(t.slice(0, -4));
-  }
-
-  // -ies: entries→entry
-  if (t.endsWith('ies') && t.length > 4) {
-    variants.add(t.slice(0, -3) + 'y');
-  }
-  // -es: processes→process, classes→class
-  else if (t.endsWith('es') && t.length > 4) {
-    variants.add(t.slice(0, -2));
-  }
-  // -s: errors→error (skip -ss endings like "class")
-  else if (t.endsWith('s') && !t.endsWith('ss') && t.length > 4) {
-    variants.add(t.slice(0, -1));
-  }
-
-  // -ed: handled→handle, propagated→propagate, carried→carry
-  if (t.endsWith('ed') && !t.endsWith('eed') && t.length > 4) {
-    variants.add(t.slice(0, -1));
-    variants.add(t.slice(0, -2));
-    if (t.endsWith('ied') && t.length > 5) {
-      variants.add(t.slice(0, -3) + 'y');
-    }
-  }
-
-  // -er: builder→build/builde, handler→handl/handle, getter→get
-  if (t.endsWith('er') && t.length > 4) {
-    const base = t.slice(0, -2);
-    variants.add(base);
-    variants.add(base + 'e');
-    if (base.length >= 2 && base[base.length - 1] === base[base.length - 2]) {
-      variants.add(base.slice(0, -1));
+  let exclusiveMatched = false;
+  for (const rule of STEM_RULES) {
+    if (rule.exclusive && exclusiveMatched) continue;
+    if (t.endsWith(rule.suffix) && t.length >= rule.minLen) {
+      for (const v of rule.stems(t)) variants.add(v);
+      if (rule.exclusive) exclusiveMatched = true;
     }
   }
 

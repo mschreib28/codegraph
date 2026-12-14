@@ -1,31 +1,41 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
-import { getNodeText, getChildByField } from '../tree-sitter-helpers';
+import { getNodeText, getChildByField, findChildByType, hasChildOfType, getModifierText } from '../tree-sitter-helpers';
 import type { LanguageExtractor } from '../tree-sitter-types';
+
+function hasInterfaceUserType(parent: SyntaxNode): boolean {
+  for (let i = 0; i < parent.childCount; i++) {
+    const child = parent.child(i);
+    if (child?.type === 'user_type') {
+      const typeId = child.namedChildren.find((c: SyntaxNode) => c.type === 'type_identifier');
+      if (typeId?.text === 'interface') return true;
+    }
+  }
+  return false;
+}
 
 /** Check if a node matches the `fun interface` misparse pattern */
 function isFunInterfaceNode(node: SyntaxNode): boolean {
-  let hasFun = false;
-  let hasInterfaceType = false;
-  for (let i = 0; i < node.childCount; i++) {
-    const child = node.child(i);
-    if (!child) continue;
-    if (child.type === 'fun' && !child.isNamed) hasFun = true;
-    if (child.type === 'user_type') {
-      const typeId = child.namedChildren.find((c: SyntaxNode) => c.type === 'type_identifier');
-      if (typeId && typeId.text === 'interface') hasInterfaceType = true;
-    }
-    // Pattern 2b: user_type("interface") is inside an ERROR child
-    if (child.type === 'ERROR') {
-      for (let j = 0; j < child.childCount; j++) {
-        const gc = child.child(j);
-        if (gc && gc.type === 'user_type') {
-          const typeId = gc.namedChildren.find((c: SyntaxNode) => c.type === 'type_identifier');
-          if (typeId && typeId.text === 'interface') hasInterfaceType = true;
-        }
+  if (!hasChildOfType(node, 'fun')) return false;
+  if (hasInterfaceUserType(node)) return true;
+  // Pattern 2b: user_type("interface") is inside an ERROR child
+  const errorChild = findChildByType(node, 'ERROR');
+  return errorChild ? hasInterfaceUserType(errorChild) : false;
+}
+
+/** Find the interface name from a misparse node (nested simple_identifier in ERROR children) */
+function findNameInMisparse(node: SyntaxNode): string | null {
+  // For function_declaration misparses, the real name is inside an ERROR child
+  if (node.type === 'function_declaration') {
+    for (let i = 0; i < node.childCount; i++) {
+      const child = node.child(i);
+      if (child?.type === 'ERROR') {
+        const id = findChildByType(child, 'simple_identifier');
+        if (id) return id.text;
       }
     }
   }
-  return hasFun && hasInterfaceType;
+  // Fallback: direct simple_identifier child (Pattern 1: ERROR node at top level)
+  return findChildByType(node, 'simple_identifier')?.text ?? null;
 }
 
 export const kotlinExtractor: LanguageExtractor = {
@@ -47,57 +57,20 @@ export const kotlinExtractor: LanguageExtractor = {
   visitNode: (node, ctx) => {
     // Handle Kotlin `fun interface` declarations.
     // Tree-sitter-kotlin doesn't support `fun interface` syntax (Kotlin 1.4+).
-    // It produces two different misparse patterns:
-    //   Pattern 1 (simple): ERROR node + sibling lambda_literal for body
-    //   Pattern 2 (complex): function_declaration misparse with ERROR child
     // Skip lambda_literal bodies that were already consumed by a fun interface ERROR node
     if (node.type === 'lambda_literal') {
       const prev = node.previousSibling;
-      if (prev && prev.type === 'ERROR' && isFunInterfaceNode(prev)) return true;
-      return false;
+      return prev?.type === 'ERROR' && isFunInterfaceNode(prev);
     }
 
     if (node.type !== 'ERROR' && node.type !== 'function_declaration') return false;
 
-    // Skip ERROR nodes that are class bodies (start with `{`). These contain parent
-    // methods + trailing `fun interface` tokens. The methods are extracted via
-    // resolveBody; handling the ERROR here would consume the whole body.
-    if (node.type === 'ERROR') {
-      const firstChild = node.child(0);
-      if (firstChild && firstChild.type === '{') return false;
-    }
+    // Skip ERROR nodes that are class bodies (start with `{`)
+    if (node.type === 'ERROR' && node.child(0)?.type === '{') return false;
 
     if (!isFunInterfaceNode(node)) return false;
 
-    // Extract the interface name.
-    // For function_declaration misparses (patterns 2a/2b), the real name is inside
-    // an ERROR child — direct simple_identifier children are the misparsed method name.
-    let nameText: string | null = null;
-    if (node.type === 'function_declaration') {
-      for (let i = 0; i < node.childCount; i++) {
-        const child = node.child(i);
-        if (child && child.type === 'ERROR') {
-          for (let j = 0; j < child.childCount; j++) {
-            const gc = child.child(j);
-            if (gc && gc.type === 'simple_identifier') {
-              nameText = gc.text;
-              break;
-            }
-          }
-          if (nameText) break;
-        }
-      }
-    }
-    // Fallback: direct simple_identifier child (Pattern 1: ERROR node at top level)
-    if (!nameText) {
-      for (let i = 0; i < node.childCount; i++) {
-        const child = node.child(i);
-        if (child && child.type === 'simple_identifier') {
-          nameText = child.text;
-          break;
-        }
-      }
-    }
+    const nameText = findNameInMisparse(node);
     if (!nameText) return false;
 
     // Create the interface node
@@ -131,60 +104,31 @@ export const kotlinExtractor: LanguageExtractor = {
   paramsField: 'function_value_parameters',
   returnField: 'type',
   resolveBody: (node, _bodyField) => {
-    // Kotlin's tree-sitter grammar doesn't use field names, so getChildByField fails.
-    // Find body by type: function_body for functions/methods, class_body for classes,
-    // enum_class_body for enums.
-    //
-    // Special case: when a class/interface contains a nested `fun interface`, tree-sitter
-    // misparsed the parent's body as an ERROR node (starting with `{`) and creates
-    // a class_body sibling for the nested interface's body. Prefer the ERROR body
-    // so the parent's methods are extracted.
+    // Prefer ERROR body (starts with `{`) over class_body to handle `fun interface` misparse
     for (let i = 0; i < node.namedChildCount; i++) {
       const child = node.namedChild(i);
-      if (child && child.type === 'ERROR') {
-        const firstChild = child.child(0);
-        if (firstChild && firstChild.type === '{') {
-          return child;
-        }
-      }
-      if (child && (child.type === 'function_body' || child.type === 'class_body' || child.type === 'enum_class_body')) {
-        return child;
-      }
+      if (child?.type === 'ERROR' && child.child(0)?.type === '{') return child;
+      if (child && (child.type === 'function_body' || child.type === 'class_body' || child.type === 'enum_class_body')) return child;
     }
     return null;
   },
   classifyClassNode: (node) => {
-    // Kotlin reuses class_declaration for classes, interfaces, and enums.
-    // Detect by checking for keyword children:
-    //   interface Foo { }       → has 'interface' keyword child
-    //   enum class Level { }    → has 'enum' keyword child
-    //   class / data class / abstract class → default 'class'
-    for (let i = 0; i < node.childCount; i++) {
-      const child = node.child(i);
-      if (!child) continue;
-      if (child.type === 'interface') return 'interface';
-      if (child.type === 'enum') return 'enum';
-    }
+    if (hasChildOfType(node, 'interface')) return 'interface';
+    if (hasChildOfType(node, 'enum')) return 'enum';
     return 'class';
   },
   getReceiverType: (node, source) => {
     // Kotlin extension functions: fun Type.method() { }
     // AST: function_declaration > user_type, ".", simple_identifier
-    // The user_type before the dot is the receiver type.
     let foundUserType: SyntaxNode | null = null;
     for (let i = 0; i < node.childCount; i++) {
       const child = node.child(i);
       if (!child) continue;
-      if (child.type === 'user_type') {
-        foundUserType = child;
-      } else if (child.type === '.' && foundUserType) {
-        // The user_type before the dot is the receiver type
+      if (child.type === 'user_type') foundUserType = child;
+      else if (child.type === '.' && foundUserType) {
         const typeId = foundUserType.namedChildren.find((c: SyntaxNode) => c.type === 'type_identifier');
         return typeId ? getNodeText(typeId, source) : getNodeText(foundUserType, source);
-      } else if (child.type === 'simple_identifier' || child.type === 'function_value_parameters') {
-        // Past the function name — no receiver
-        break;
-      }
+      } else if (child.type === 'simple_identifier' || child.type === 'function_value_parameters') break;
     }
     return undefined;
   },
@@ -200,32 +144,19 @@ export const kotlinExtractor: LanguageExtractor = {
     return sig;
   },
   getVisibility: (node) => {
-    // Check for visibility modifiers in Kotlin
-    for (let i = 0; i < node.childCount; i++) {
-      const child = node.child(i);
-      if (child?.type === 'modifiers') {
-        const text = child.text;
-        if (text.includes('public')) return 'public';
-        if (text.includes('private')) return 'private';
-        if (text.includes('protected')) return 'protected';
-        if (text.includes('internal')) return 'internal';
-      }
-    }
-    return 'public'; // Kotlin defaults to public
+    const text = getModifierText(node);
+    if (!text) return 'public';
+    if (text.includes('private')) return 'private';
+    if (text.includes('protected')) return 'protected';
+    if (text.includes('internal')) return 'internal';
+    return 'public';
   },
   isStatic: (_node) => {
     // Kotlin doesn't have static, uses companion objects
     return false;
   },
   isAsync: (node) => {
-    // Kotlin uses suspend keyword for coroutines
-    for (let i = 0; i < node.childCount; i++) {
-      const child = node.child(i);
-      if (child?.type === 'modifiers' && child.text.includes('suspend')) {
-        return true;
-      }
-    }
-    return false;
+    return getModifierText(node)?.includes('suspend') ?? false;
   },
   extractImport: (node, source) => {
     const importText = source.substring(node.startIndex, node.endIndex).trim();

@@ -106,6 +106,48 @@ export async function startUiServer(
   };
 }
 
+interface RouteContext {
+  cg: CodeGraph;
+  getGraph: () => UiGraph;
+  invalidate: () => void;
+  parsed: URL;
+}
+
+type ApiResult = { status: number; body: unknown };
+
+interface Route {
+  pattern: string | RegExp;
+  handler: (ctx: RouteContext, match: RegExpMatchArray | null) => ApiResult | null;
+}
+
+const API_ROUTES: Route[] = [
+  { pattern: '/api/graph', handler: (ctx) => ({ status: 200, body: ctx.getGraph() }) },
+  { pattern: '/api/refresh', handler: (ctx) => { ctx.invalidate(); return { status: 200, body: { ok: true } }; } },
+  { pattern: '/api/stats', handler: (ctx) => ({ status: 200, body: ctx.cg.getStats() }) },
+  { pattern: '/api/complexity', handler: (ctx) => ({ status: 200, body: buildComplexityReport(ctx.cg) }) },
+  { pattern: /^\/api\/complexity\/file\/(.+)$/, handler: (ctx, m) => {
+    const safe = sanitizeStaticPath(decodeURIComponent(m![1]!));
+    if (!safe) return { status: 400, body: { error: 'Invalid file path' } };
+    return { status: 200, body: { filePath: safe, metrics: ctx.cg.getComplexityForFile(safe) } };
+  }},
+  { pattern: '/api/search', handler: (ctx) => {
+    const q = ctx.parsed.searchParams.get('q')?.trim();
+    if (!q) return { status: 400, body: { error: 'Missing query parameter `q`' } };
+    const limit = clampInt(ctx.parsed.searchParams.get('limit'), 1, 1000, 200);
+    return { status: 200, body: searchAndProject(ctx.cg, ctx.getGraph(), q, limit) };
+  }},
+  { pattern: /^\/api\/file\/(.+)\/expand$/, handler: (ctx, m) => {
+    const fileId = decodeURIComponent(m![1]!);
+    return { status: 200, body: expandFile(ctx.cg, fileId) };
+  }},
+  { pattern: /^\/api\/node\/(.+)$/, handler: (ctx, m) => {
+    const nodeId = decodeURIComponent(m![1]!);
+    const node = ctx.cg.getNode(nodeId);
+    if (!node) return { status: 404, body: { error: `Node ${nodeId} not found` } };
+    return { status: 200, body: { node, incoming: ctx.cg.getIncomingEdges(nodeId), outgoing: ctx.cg.getOutgoingEdges(nodeId) } };
+  }},
+];
+
 async function handleRequest(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -114,14 +156,10 @@ async function handleRequest(
   getGraph: () => UiGraph,
   invalidate: () => void
 ): Promise<void> {
-  if (!req.url) {
-    sendJson(res, 400, { error: 'Missing URL' });
-    return;
-  }
+  if (!req.url) { sendJson(res, 400, { error: 'Missing URL' }); return; }
   const parsed = new URL(req.url, 'http://localhost');
   const pathname = parsed.pathname;
 
-  // Only allow GET (the API is read-only).
   if (req.method !== 'GET') {
     res.statusCode = 405;
     res.setHeader('Allow', 'GET');
@@ -129,87 +167,29 @@ async function handleRequest(
     return;
   }
 
-  // ---- API routes ---------------------------------------------------------
-  if (pathname === '/api/graph') {
-    sendJson(res, 200, getGraph());
-    return;
-  }
-
-  if (pathname === '/api/refresh') {
-    invalidate();
-    sendJson(res, 200, { ok: true });
-    return;
-  }
-
-  if (pathname === '/api/stats') {
-    sendJson(res, 200, cg.getStats());
-    return;
-  }
-
-  if (pathname === '/api/complexity') {
-    sendJson(res, 200, buildComplexityReport(cg));
-    return;
-  }
-
-  // /api/complexity/file/<urlencoded path>
-  const complexityFileMatch = pathname.match(/^\/api\/complexity\/file\/(.+)$/);
-  if (complexityFileMatch && complexityFileMatch[1]) {
-    const safe = sanitizeStaticPath(decodeURIComponent(complexityFileMatch[1]));
-    if (!safe) {
-      sendJson(res, 400, { error: 'Invalid file path' });
-      return;
+  // API routes
+  const ctx: RouteContext = { cg, getGraph, invalidate, parsed };
+  for (const route of API_ROUTES) {
+    if (typeof route.pattern === 'string') {
+      if (pathname !== route.pattern) continue;
+      const result = route.handler(ctx, null);
+      if (result) { sendJson(res, result.status, result.body); return; }
+    } else {
+      const m = pathname.match(route.pattern);
+      if (!m) continue;
+      const result = route.handler(ctx, m);
+      if (result) { sendJson(res, result.status, result.body); return; }
     }
-    sendJson(res, 200, { filePath: safe, metrics: cg.getComplexityForFile(safe) });
-    return;
   }
 
-  if (pathname === '/api/search') {
-    const q = parsed.searchParams.get('q')?.trim();
-    if (!q) {
-      sendJson(res, 400, { error: 'Missing query parameter `q`' });
-      return;
-    }
-    const limit = clampInt(parsed.searchParams.get('limit'), 1, 1000, 200);
-    sendJson(res, 200, searchAndProject(cg, getGraph(), q, limit));
-    return;
-  }
-
-  // /api/file/<urlencoded fileId>/expand
-  const expandMatch = pathname.match(/^\/api\/file\/(.+)\/expand$/);
-  if (expandMatch && expandMatch[1]) {
-    const fileId = decodeURIComponent(expandMatch[1]);
-    sendJson(res, 200, expandFile(cg, fileId));
-    return;
-  }
-
-  // /api/node/<urlencoded id>
-  const nodeMatch = pathname.match(/^\/api\/node\/(.+)$/);
-  if (nodeMatch && nodeMatch[1]) {
-    const nodeId = decodeURIComponent(nodeMatch[1]);
-    const node = cg.getNode(nodeId);
-    if (!node) {
-      sendJson(res, 404, { error: `Node ${nodeId} not found` });
-      return;
-    }
-    const incoming = cg.getIncomingEdges(nodeId);
-    const outgoing = cg.getOutgoingEdges(nodeId);
-    sendJson(res, 200, { node, incoming, outgoing });
-    return;
-  }
-
-  // ---- Static assets ------------------------------------------------------
+  // Static assets
   if (pathname === '/' || pathname === '/index.html') {
     serveFile(res, path.join(publicDir, 'index.html'));
     return;
   }
-
   if (pathname.startsWith('/static/')) {
     const safe = sanitizeStaticPath(pathname.slice('/static/'.length));
-    if (!safe) {
-      res.statusCode = 400;
-      res.end('Bad Request');
-      return;
-    }
+    if (!safe) { res.statusCode = 400; res.end('Bad Request'); return; }
     serveFile(res, path.join(publicDir, 'static', safe));
     return;
   }

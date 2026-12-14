@@ -114,7 +114,14 @@ class WasmDatabaseAdapter implements SqliteDatabase {
       },
       get(...params: any[]) {
         const resolved = resolveParams(params, paramOrder);
-        return resolved !== undefined ? stmt.get(resolved) : stmt.get();
+        try {
+          return resolved !== undefined ? stmt.get(resolved) : stmt.get();
+        } finally {
+          // get() steps once and leaves the statement active until the next
+          // bind. An active statement blocks VACUUM ("SQL statements in
+          // progress"), so reset it now.
+          try { stmt._reset(); } catch { /* finalized */ }
+        }
       },
       all(...params: any[]) {
         const resolved = resolveParams(params, paramOrder);
@@ -179,6 +186,7 @@ class WasmDatabaseAdapter implements SqliteDatabase {
   }
 
   close(): void {
+    if (!this._db.isOpen) return;
     // Finalize all tracked statements before closing.
     // node-sqlite3-wasm won't release its directory-based file lock
     // if any prepared statements remain open.
