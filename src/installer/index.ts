@@ -220,21 +220,31 @@ function installGlobally(clack: typeof import('@clack/prompts')): void {
 }
 
 /**
- * True when `codegraph` resolves on PATH to something that outlives this
- * process. A copy inside npx's temporary cache (`_npx`) doesn't count:
- * it disappears once `npx ... install` exits.
+ * True when some PATH entry outside npx's temporary cache (`_npx`) holds
+ * a `codegraph` executable. We walk PATH ourselves instead of using
+ * `command -v`, which reports only the first match: an npx copy earlier
+ * in PATH would hide a valid global install.
  */
 export function hasLastingCodegraphOnPath(): boolean {
-  try {
-    const cmd = process.platform === 'win32' ? 'where codegraph' : 'command -v codegraph';
-    const out = execSync(cmd, { stdio: ['ignore', 'pipe', 'ignore'] }).toString();
-    return out
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .some((l) => l.length > 0 && !/[\\/]_npx[\\/]/.test(l));
-  } catch {
-    return false;
+  const isWin = process.platform === 'win32';
+  const exts = isWin
+    ? (process.env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
+    : [''];
+  const dirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    if (/[\\/]_npx([\\/]|$)/.test(dir)) continue;
+    for (const ext of exts) {
+      const candidate = path.join(dir, 'codegraph' + ext);
+      try {
+        if (!fs.statSync(candidate).isFile()) continue;
+        if (!isWin) fs.accessSync(candidate, fs.constants.X_OK);
+        return true;
+      } catch {
+        /* not here */
+      }
+    }
   }
+  return false;
 }
 
 /**

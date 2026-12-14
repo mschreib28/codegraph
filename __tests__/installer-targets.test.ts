@@ -20,6 +20,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { ALL_TARGETS, getTarget, resolveTargetFlag } from '../src/installer/targets/registry';
 import { upsertTomlTable, removeTomlTable, buildTomlTable } from '../src/installer/targets/toml';
+import { hasLastingCodegraphOnPath } from '../src/installer';
 
 function mkTmpDir(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `cg-targets-${label}-`));
@@ -352,6 +353,21 @@ describe('Installer targets — TOML serializer (Codex backbone)', () => {
     }
   });
 
+  const QUOTED_BRACKET_AFTER =
+    '[mcp_servers.codegraph]\ncommand = "old"\n[mcp_servers."helper[dev]"]\ncommand = "keep"\n';
+
+  it('upsert stops at a following header whose quoted key contains brackets', () => {
+    const block = buildTomlTable('mcp_servers.codegraph', { command: 'codegraph', args: ['serve'] });
+    const { content } = upsertTomlTable(QUOTED_BRACKET_AFTER, 'mcp_servers.codegraph', block);
+    expect(content).toContain('[mcp_servers."helper[dev]"]\ncommand = "keep"');
+    expect(content).not.toContain('command = "old"');
+  });
+
+  it('remove stops at a following header whose quoted key contains brackets', () => {
+    const { content } = removeTomlTable(QUOTED_BRACKET_AFTER, 'mcp_servers.codegraph');
+    expect(content).toBe('[mcp_servers."helper[dev]"]\ncommand = "keep"\n');
+  });
+
   it('upsert does not treat lines inside a multi-line array as headers', () => {
     const existing = '[mcp_servers.codegraph]\nargs = [\n  "serve",\n]\n\n[keep]\nx = 1\n';
     const { content } = removeTomlTable(existing, 'mcp_servers.codegraph');
@@ -369,3 +385,40 @@ function listAllFiles(dir: string): string[] {
   }
   return out;
 }
+
+describe('Installer — hasLastingCodegraphOnPath', () => {
+  let tmp: string;
+  let prevPath: string | undefined;
+  const exe = process.platform === 'win32' ? 'codegraph.cmd' : 'codegraph';
+
+  beforeEach(() => {
+    tmp = mkTmpDir('path');
+    prevPath = process.env.PATH;
+  });
+  afterEach(() => {
+    process.env.PATH = prevPath;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  function binDir(rel: string): string {
+    const dir = path.join(tmp, rel);
+    fs.mkdirSync(dir, { recursive: true });
+    const f = path.join(dir, exe);
+    fs.writeFileSync(f, '#!/bin/sh\n');
+    fs.chmodSync(f, 0o755);
+    return dir;
+  }
+
+  it('finds a global install listed after an npx cache copy', () => {
+    const npx = binDir(path.join('.npm', '_npx', 'abc123', 'node_modules', '.bin'));
+    const global = binDir('global-bin');
+    process.env.PATH = [npx, global].join(path.delimiter);
+    expect(hasLastingCodegraphOnPath()).toBe(true);
+  });
+
+  it('ignores a copy that exists only in the npx cache', () => {
+    const npx = binDir(path.join('.npm', '_npx', 'abc123', 'node_modules', '.bin'));
+    process.env.PATH = [npx, path.join(tmp, 'empty')].join(path.delimiter);
+    expect(hasLastingCodegraphOnPath()).toBe(false);
+  });
+});

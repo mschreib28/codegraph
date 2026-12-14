@@ -121,10 +121,12 @@ export function removeTomlTable(
 /**
  * A line that is a TOML table header: `[a.b]` or array-of-tables
  * `[[a.b]]`, with optional surrounding whitespace and trailing comment.
+ * Quoted key segments may contain brackets (`[servers."x[dev]"]`).
  * Requiring the whole line to be a header keeps lines inside multi-line
  * array values (e.g. `  "x",`) from matching.
  */
-const ANY_HEADER_LINE = /^[ \t]*\[\[?[^\[\]\n]+\]\]?[ \t]*(#.*)?$/;
+const ANY_HEADER_LINE =
+  /^[ \t]*\[\[?(?:[^[\]"'#\n]|"(?:[^"\\\n]|\\.)*"|'[^'\n]*')+\]\]?[ \t]*(#.*)?$/;
 
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
