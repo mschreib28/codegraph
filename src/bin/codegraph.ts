@@ -2665,6 +2665,7 @@ program
         console.error(chalk.cyan('  codegraph_node') + '      - Get symbol details');
         console.error(chalk.cyan('  codegraph_files') + '     - Get project file structure');
         console.error(chalk.cyan('  codegraph_status') + '    - Get index status');
+        console.error(chalk.cyan('  codegraph_complexity') + ' - Cyclomatic complexity and dependency metrics');
       }
     } catch (err) {
       error(`Failed to start server: ${err instanceof Error ? err.message : String(err)}`);
@@ -3266,6 +3267,99 @@ program
       cg.destroy();
     } catch (err) {
       error(`Affected analysis failed: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
+  });
+
+/** Functions `codegraph complexity` lists after a run; the MCP tool and the library read them all. */
+const CLI_COMPLEXITY_TOP_SHOWN = 10;
+
+/**
+ * codegraph complexity [path]
+ *
+ * Cyclomatic complexity per function for every indexed language (native AST),
+ * plus fan-in / fan-out / circular for JS/TS when madge is installed. A path
+ * inside the project scopes the run to that directory.
+ */
+program
+  .command('complexity [path]')
+  .description('Analyze code complexity (cyclomatic per function for all languages; madge fan-in/fan-out/circular for JS/TS)')
+  .option('-l, --language <lang>', 'Restrict to a single language (e.g. python, typescript)')
+  .option('-q, --quiet', 'Print only the summary line')
+  .option('-j, --json', 'Output a JSON summary')
+  .action(async (pathArg: string | undefined, options: { language?: string; quiet?: boolean; json?: boolean }) => {
+    const targetDir = path.resolve(pathArg || process.cwd());
+    const projectPath = resolveProjectPath(pathArg);
+    // Analysis is scoped to the directory asked for, relative to the project
+    // root the walk up found; the root itself means the whole project.
+    const relative = path.relative(projectPath, targetDir).split(path.sep).join('/');
+    const targetPath = relative && !relative.startsWith('..') ? relative : undefined;
+
+    try {
+      if (!isInitialized(projectPath)) {
+        error(`CodeGraph not initialized in ${projectPath}`);
+        info('Run "codegraph init" first');
+        process.exit(1);
+      }
+
+      const { default: CodeGraph } = await loadCodeGraph();
+      const cg = await CodeGraph.open(projectPath);
+      try {
+        const summary = await cg.analyzeComplexity({
+          language: options.language as never,
+          targetPath,
+        });
+
+        if (options.json) {
+          console.log(JSON.stringify(summary, null, 2));
+          return;
+        }
+
+        if (summary.metricsRecorded === 0 && summary.toolsRun.length === 0) {
+          warn(targetPath
+            ? `No analyzable source files indexed under ${targetPath}`
+            : 'No analyzable source files in the index');
+          for (const skip of summary.toolsSkipped) {
+            info(`  ${skip.tool}: ${skip.reason}`);
+          }
+        } else {
+          success(`Recorded ${formatNumber(summary.metricsRecorded)} metrics across ${formatNumber(summary.filesAnalyzed)} files`);
+          if (summary.toolsRun.length > 0) {
+            info(`Tools: ${summary.toolsRun.join(', ')} ${getGlyphs().dash} ${formatDuration(summary.durationMs)}`);
+          }
+          if (options.quiet) return;
+          for (const skip of summary.toolsSkipped) {
+            warn(`Skipped ${skip.tool}: ${skip.reason}`);
+          }
+          if (summary.warnings.length > 0) {
+            warn(`${formatNumber(summary.warnings.length)} file(s) skipped due to errors:`);
+            const preview = summary.warnings.slice(0, 10);
+            for (const w of preview) {
+              info(`  [${w.tool}] ${w.filePath}: ${w.reason}`);
+            }
+            if (summary.warnings.length > preview.length) {
+              info(`  ...and ${formatNumber(summary.warnings.length - preview.length)} more (use --json to see all)`);
+            }
+          }
+
+          const inScope = (f: string) => !targetPath || f === targetPath || f.startsWith(targetPath + '/');
+          const top = cg.getComplexityMetrics()
+            .filter((r) => r.metric === 'cyclomatic' && inScope(r.filePath))
+            .sort((a, b) => b.value - a.value)
+            .slice(0, CLI_COMPLEXITY_TOP_SHOWN);
+          if (top.length > 0) {
+            console.log(chalk.bold('\nMost complex functions (cyclomatic):'));
+            for (const r of top) {
+              const where = `${r.filePath}${r.startLine ? `:${r.startLine}` : ''}`;
+              console.log(`  ${String(r.value).padStart(4)}  ${r.symbolName ?? '(anonymous)'}  ${chalk.dim(where)}`);
+            }
+          }
+        }
+      } finally {
+        cg.destroy();
+      }
+    } catch (err) {
+      error(`Failed to analyze complexity: ${err instanceof Error ? err.message : String(err)}`);
       process.exit(1);
     }
   });

@@ -10,7 +10,7 @@ import { referenceNameTail, MEMBER_TAIL_SQL, MODULE_PARKED_SQL } from './referen
 /**
  * Current schema version
  */
-export const CURRENT_SCHEMA_VERSION = 17;
+export const CURRENT_SCHEMA_VERSION = 18;
 
 /**
  * Migration definition
@@ -356,7 +356,83 @@ const migrations: Migration[] = [
       }
     },
   },
+  {
+    version: 18,
+    description: 'Add complexity_metrics for codegraph complexity analysis',
+    up: (db) => {
+      // DDL plus a dedup that only has work on a database the
+      // @mschreib28/codegraph fork built before it carried the UNIQUE index
+      // (its old v4). Empty until `codegraph complexity` runs. Keep the
+      // definitions in lockstep with schema.sql.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS complexity_metrics (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          file_path TEXT NOT NULL,
+          node_id TEXT,
+          symbol_name TEXT,
+          start_line INTEGER,
+          language TEXT NOT NULL,
+          tool TEXT NOT NULL,
+          metric TEXT NOT NULL,
+          value REAL NOT NULL,
+          computed_at INTEGER NOT NULL,
+          FOREIGN KEY (node_id) REFERENCES nodes(id) ON DELETE SET NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_complexity_file ON complexity_metrics(file_path);
+        CREATE INDEX IF NOT EXISTS idx_complexity_node ON complexity_metrics(node_id);
+        CREATE INDEX IF NOT EXISTS idx_complexity_metric ON complexity_metrics(metric, value);
+        CREATE INDEX IF NOT EXISTS idx_complexity_tool ON complexity_metrics(tool);
+        DELETE FROM complexity_metrics WHERE id NOT IN (
+          SELECT MAX(id) FROM complexity_metrics
+          GROUP BY file_path, tool, metric,
+                   COALESCE(symbol_name, ''),
+                   COALESCE(start_line, -1)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_complexity_unique ON complexity_metrics(
+          file_path, tool, metric,
+          COALESCE(symbol_name, ''),
+          COALESCE(start_line, -1)
+        );
+      `);
+    },
+  },
 ];
+
+/**
+ * The @mschreib28/codegraph fork numbered its two complexity migrations 4 and
+ * 5 (schema v5), where upstream's v4 drops two edge indexes and v5 adds
+ * `nodes.return_type`. A database the fork built therefore claims v5 without
+ * upstream's v4/v5, and replaying from 5 would skip them: every query that
+ * reads `return_type` would fail. Recognise that lineage (the fork's table is
+ * there, upstream's column is not), forget the fork's version rows, and replay
+ * from v3, which both lines share. Returns the version to migrate from.
+ */
+function forkLineageFloor(db: SqliteDatabase, fromVersion: number): number {
+  if (fromVersion < 4 || fromVersion > 5) return fromVersion;
+  // Checked and repaired under the write lock, like a migration: a process
+  // opening the same database meanwhile sees either the fork's rows or
+  // upstream's, never half of each.
+  return db.transaction(() => {
+    const hasTable = (name: string): boolean =>
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined;
+    if (!hasTable('complexity_metrics') || !hasTable('nodes')) return fromVersion;
+    const hasReturnType =
+      db.prepare("SELECT 1 FROM pragma_table_info('nodes') WHERE name = 'return_type'").get() !== undefined;
+    if (hasReturnType) return fromVersion;
+    // Only the fork's rows go: upstream's own v4, recorded by a process that
+    // repaired this database a moment ago, carries upstream's description.
+    const rows = db
+      .prepare('SELECT version, description FROM schema_versions WHERE version IN (4, 5)')
+      .all() as Array<{ version: number; description: string | null }>;
+    const forkRows = rows.filter(
+      (r) => r.description !== migrations.find((m) => m.version === r.version)?.description
+    );
+    if (forkRows.length === 0) return fromVersion;
+    const forget = db.prepare('DELETE FROM schema_versions WHERE version = ?');
+    for (const r of forkRows) forget.run(r.version);
+    return 3;
+  }, { immediate: true })();
+}
 
 /**
  * Get the current schema version from the database
@@ -396,6 +472,7 @@ function recordMigration(db: SqliteDatabase, version: number, description: strin
  * v1 and the current version, and a rewound one replays what is above it.
  */
 export function runMigrations(db: SqliteDatabase, fromVersion: number): void {
+  fromVersion = forkLineageFloor(db, fromVersion);
   const pending = migrations.filter((m) => m.version > fromVersion);
 
   if (pending.length === 0) {

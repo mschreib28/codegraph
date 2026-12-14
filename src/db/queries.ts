@@ -539,6 +539,7 @@ export class QueryBuilder {
     insertFile?: SqliteStatement;
     updateFile?: SqliteStatement;
     deleteFile?: SqliteStatement;
+    deleteComplexityMetricsByFile?: SqliteStatement;
     getFileByPath?: SqliteStatement;
     getAllFiles?: SqliteStatement;
     hasFilesUnder?: SqliteStatement;
@@ -4678,11 +4679,29 @@ export class QueryBuilder {
   deleteFile(filePath: string): void {
     this.db.transaction(() => {
       this.deleteNodesByFile(filePath);
+      // A re-index goes through here too: the file's metrics describe the old
+      // content, and its rows would otherwise outlive the nodes they link to.
+      this.deleteComplexityMetricsByFile(filePath);
       if (!this.stmts.deleteFile) {
         this.stmts.deleteFile = this.db.prepare('DELETE FROM files WHERE path = ?');
       }
       this.stmts.deleteFile.run(filePath);
     })();
+  }
+
+  /**
+   * Delete complexity rows for a single file. The FK on node_id is
+   * ON DELETE SET NULL, so deleting nodes alone leaves orphan rows behind.
+   */
+  deleteComplexityMetricsByFile(filePath: string): void {
+    // Before schema v18 there is no table to clean.
+    if (!this.hasSchema('complexity_metrics')) return;
+    if (!this.stmts.deleteComplexityMetricsByFile) {
+      this.stmts.deleteComplexityMetricsByFile = this.db.prepare(
+        'DELETE FROM complexity_metrics WHERE file_path = ?'
+      );
+    }
+    this.stmts.deleteComplexityMetricsByFile.run(filePath);
   }
 
   /**
@@ -6371,8 +6390,200 @@ export class QueryBuilder {
       this.db.exec('DELETE FROM edges');
       this.db.exec('DELETE FROM nodes');
       this.db.exec('DELETE FROM files');
+      if (this.hasSchema('complexity_metrics')) this.db.exec('DELETE FROM complexity_metrics');
     })();
   }
+
+  // ===========================================================================
+  // Complexity Metrics
+  // ===========================================================================
+
+  /**
+   * Insert a batch of complexity records inside a transaction.
+   */
+  insertComplexityRecords(records: ComplexityRecordInput[]): void {
+    if (records.length === 0) return;
+    this.db.transaction(() => {
+      this.insertComplexityRecordsRaw(records);
+    })();
+  }
+
+  private insertComplexityRecordsRaw(records: ComplexityRecordInput[]): void {
+    if (records.length === 0) return;
+    // INSERT OR REPLACE makes re-runs idempotent against the
+    // idx_complexity_unique constraint (file_path, tool, metric, symbol_name,
+    // start_line), so accidental double-runs don't accumulate stale rows.
+    const stmt = this.db.prepare(`
+      INSERT OR REPLACE INTO complexity_metrics (
+        file_path, node_id, symbol_name, start_line,
+        language, tool, metric, value, computed_at
+      ) VALUES (
+        @filePath, @nodeId, @symbolName, @startLine,
+        @language, @tool, @metric, @value, @computedAt
+      )
+    `);
+    for (const r of records) {
+      stmt.run({
+        filePath: r.filePath,
+        nodeId: r.nodeId ?? null,
+        symbolName: r.symbolName ?? null,
+        startLine: r.startLine ?? null,
+        language: r.language,
+        tool: r.tool,
+        metric: r.metric,
+        value: r.value,
+        computedAt: r.computedAt,
+      });
+    }
+  }
+
+  /**
+   * Remove every complexity row.
+   */
+  clearComplexityMetrics(): void {
+    this.db.exec('DELETE FROM complexity_metrics');
+  }
+
+  /**
+   * Insert complexity records and link them to graph nodes atomically.
+   * Either both steps commit or neither, so a failure can't leave the table
+   * half-linked.
+   */
+  storeComplexityRecords(records: ComplexityRecordInput[]): void {
+    if (records.length === 0) return;
+    this.db.transaction(() => {
+      this.insertComplexityRecordsRaw(records);
+      this.linkComplexityToNodes();
+    })();
+  }
+
+  /**
+   * Replace the metrics of a run's scope with `records`, and link them, in one
+   * transaction. `files` null replaces every row; otherwise only those files'
+   * rows are dropped first, so a run scoped to one directory keeps the rest.
+   */
+  replaceComplexityRecords(records: ComplexityRecordInput[], files: string[] | null): void {
+    this.db.transaction(() => {
+      if (files === null) {
+        this.clearComplexityMetrics();
+      } else {
+        for (const f of files) this.deleteComplexityMetricsByFile(f);
+      }
+      this.insertComplexityRecordsRaw(records);
+      this.linkComplexityToNodes();
+    })();
+  }
+
+  /**
+   * Best-effort link of complexity rows to graph nodes via (file_path,
+   * symbol_name, start_line), then (file_path, symbol_name) when the lines
+   * diverge. Updates only rows whose node_id is NULL.
+   */
+  linkComplexityToNodes(): void {
+    this.db.exec(`
+      UPDATE complexity_metrics
+      SET node_id = (
+        SELECT n.id FROM nodes n
+        WHERE n.file_path = complexity_metrics.file_path
+          AND n.name = complexity_metrics.symbol_name
+          AND n.start_line = complexity_metrics.start_line
+        LIMIT 1
+      )
+      WHERE node_id IS NULL
+        AND symbol_name IS NOT NULL
+        AND start_line IS NOT NULL
+    `);
+    this.db.exec(`
+      UPDATE complexity_metrics
+      SET node_id = (
+        SELECT n.id FROM nodes n
+        WHERE n.file_path = complexity_metrics.file_path
+          AND n.name = complexity_metrics.symbol_name
+        LIMIT 1
+      )
+      WHERE node_id IS NULL AND symbol_name IS NOT NULL
+    `);
+  }
+
+  /**
+   * Return every complexity row.
+   */
+  getAllComplexityMetrics(): ComplexityMetricRow[] {
+    if (!this.hasSchema('complexity_metrics')) return [];
+    const rows = this.db.prepare(`
+      SELECT file_path, node_id, symbol_name, start_line,
+             language, tool, metric, value, computed_at
+      FROM complexity_metrics
+    `).all() as ComplexityMetricDbRow[];
+    return rows.map(rowToComplexityMetric);
+  }
+
+  /**
+   * Get all complexity rows for a single file, by metric then highest value.
+   */
+  getComplexityForFile(filePath: string): ComplexityMetricRow[] {
+    if (!this.hasSchema('complexity_metrics')) return [];
+    const rows = this.db.prepare(`
+      SELECT file_path, node_id, symbol_name, start_line,
+             language, tool, metric, value, computed_at
+      FROM complexity_metrics
+      WHERE file_path = ?
+      ORDER BY metric, value DESC
+    `).all(filePath) as ComplexityMetricDbRow[];
+    return rows.map(rowToComplexityMetric);
+  }
+}
+
+/** One complexity measurement to store (see `src/complexity/types.ts`). */
+export interface ComplexityRecordInput {
+  filePath: string;
+  nodeId?: string | null;
+  symbolName?: string | null;
+  startLine?: number | null;
+  language: string;
+  tool: string;
+  metric: string;
+  value: number;
+  computedAt: number;
+}
+
+/** One stored complexity row. */
+export interface ComplexityMetricRow {
+  filePath: string;
+  nodeId: string | null;
+  symbolName: string | null;
+  startLine: number | null;
+  language: string;
+  tool: string;
+  metric: string;
+  value: number;
+  computedAt: number;
+}
+
+interface ComplexityMetricDbRow {
+  file_path: string;
+  node_id: string | null;
+  symbol_name: string | null;
+  start_line: number | null;
+  language: string;
+  tool: string;
+  metric: string;
+  value: number;
+  computed_at: number;
+}
+
+function rowToComplexityMetric(r: ComplexityMetricDbRow): ComplexityMetricRow {
+  return {
+    filePath: r.file_path,
+    nodeId: r.node_id,
+    symbolName: r.symbol_name,
+    startLine: r.start_line,
+    language: r.language,
+    tool: r.tool,
+    metric: r.metric,
+    value: r.value,
+    computedAt: r.computed_at,
+  };
 }
 
 /**

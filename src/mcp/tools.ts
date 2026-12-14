@@ -2065,6 +2065,44 @@ export const tools: ToolDefinition[] = [
     },
     annotations: READ_ONLY_ANNOTATIONS,
   },
+  {
+    // Not on the default surface (DEFAULT_MCP_TOOLS): enable it with
+    // CODEGRAPH_MCP_TOOLS=explore,complexity. `analyze` writes metrics into
+    // the index (never the workspace), so the read-only contract holds.
+    name: 'codegraph_complexity',
+    description: 'Cyclomatic complexity per function (all languages) plus fan-in/fan-out/circular for JS/TS. action="get": stored metrics, highest first; "get-file": one file; "analyze": recompute and store.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['get', 'get-file', 'analyze'],
+          description: '"get" returns stored metrics across the project, "get-file" returns metrics for one file, "analyze" runs the analysis and stores the results',
+        },
+        filePath: {
+          type: 'string',
+          description: 'Project-relative file path (required for get-file)',
+        },
+        metric: {
+          type: 'string',
+          enum: ['cyclomatic', 'maintainability', 'fan_in', 'fan_out', 'is_circular'],
+          description: 'Only this metric (default: all)',
+        },
+        minValue: {
+          type: 'number',
+          description: 'Only records with value >= this threshold (e.g. 15 for high cyclomatic complexity)',
+        },
+        limit: {
+          type: 'number',
+          description: 'Maximum number of records to return (default: 50)',
+          default: 50,
+        },
+        projectPath: projectPathProperty,
+      },
+      required: ['action'],
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
 ];
 
 /**
@@ -2184,6 +2222,31 @@ export function getStaticTools(): ToolDefinition[] {
  * untouched, and `CODEGRAPH_MCP_TOOLS=explore,node,...` re-enables any of them.
  */
 const DEFAULT_MCP_TOOLS = new Set(['explore']);
+
+/** codegraph_complexity's listing: grouped by metric when several are present. */
+function formatComplexityRecords(
+  records: ReadonlyArray<{ filePath: string; symbolName: string | null; startLine: number | null; metric: string; value: number }>,
+  title: string
+): string {
+  const lines: string[] = [`## ${title}`, ''];
+  const byMetric = new Map<string, typeof records[number][]>();
+  for (const r of records) {
+    const group = byMetric.get(r.metric);
+    if (group) group.push(r);
+    else byMetric.set(r.metric, [r]);
+  }
+  for (const [metric, group] of byMetric) {
+    if (byMetric.size > 1) lines.push(`### ${metric}`, '');
+    for (const r of group) {
+      const loc = r.startLine ? `:${r.startLine}` : '';
+      const symbol = r.symbolName ? `**${r.symbolName}**` : r.filePath;
+      lines.push(`- ${symbol} — \`${r.filePath}${loc}\` → ${r.value}`);
+    }
+    lines.push('');
+  }
+  if (records.length === 0) lines.push('No records match the filter.');
+  return lines.join('\n').trimEnd();
+}
 
 /** Call-site lines codegraph_callers shows per caller (#2909), so one busy caller stays one line. */
 const MCP_CALL_SITES_SHOWN = 10;
@@ -3422,6 +3485,12 @@ export class ToolHandler {
       // thread against the watched default instance, so it is NEVER off-loaded to
       // a worker (whose read connection has no watcher). It also skips the
       // auto-banner wrapper to avoid duplicating its own pending-files section.
+      // codegraph_complexity's `analyze` writes the index, which a worker's
+      // read-only connection can't, so the tool runs here like status.
+      if (toolName === 'codegraph_complexity') {
+        return await this.handleComplexity(args);
+      }
+
       if (toolName === 'codegraph_status') {
         const result = await this.handleStatus(args);
         return this.withIndexVersionNotice(
@@ -3646,6 +3715,7 @@ export class ToolHandler {
       case 'codegraph_explore': return await this.handleExplore(args);
       case 'codegraph_node': return await this.handleNode(args);
       case 'codegraph_files': return await this.handleFiles(args);
+      case 'codegraph_complexity': return await this.handleComplexity(args);
       default: return this.errorResult(`Unknown tool: ${toolName}`);
     }
   }
@@ -9146,6 +9216,82 @@ export class ToolHandler {
   /**
    * Handle codegraph_status
    */
+  /**
+   * Handle codegraph_complexity
+   */
+  private async handleComplexity(args: Record<string, unknown>): Promise<ToolResult> {
+    const action = args.action;
+    if (action !== 'get' && action !== 'get-file' && action !== 'analyze') {
+      return this.errorResult('action must be one of "get", "get-file", "analyze"');
+    }
+    const cg = this.getCodeGraph(args.projectPath as string | undefined);
+    const metricFilter = typeof args.metric === 'string' ? args.metric : undefined;
+    const minValue = typeof args.minValue === 'number' ? args.minValue : undefined;
+    const limit = Math.floor(clamp((args.limit as number) || 50, 1, 500));
+    const keep = (r: { metric: string; value: number }) =>
+      (!metricFilter || r.metric === metricFilter) && (minValue === undefined || r.value >= minValue);
+
+    if (action === 'analyze') {
+      let summary: Awaited<ReturnType<CodeGraph['analyzeComplexity']>>;
+      try {
+        summary = await cg.analyzeComplexity();
+      } catch (err) {
+        // Lock held by an index run, or a read-only instance: expected and
+        // recoverable, so success-shaped guidance rather than isError.
+        return this.textResult(
+          `Complexity analysis could not run now: ${err instanceof Error ? err.message : String(err)}\n` +
+          'Stored metrics (if any) are still available with action="get"; the user can also run `codegraph complexity`.'
+        );
+      }
+      const lines: string[] = [
+        '## Complexity Analysis Complete',
+        '',
+        `**Files analyzed:** ${summary.filesAnalyzed}`,
+        `**Metrics recorded:** ${summary.metricsRecorded}`,
+        `**Tools run:** ${summary.toolsRun.join(', ') || 'none'}`,
+        `**Duration:** ${summary.durationMs}ms`,
+      ];
+      if (summary.toolsSkipped.length > 0) {
+        lines.push('', '**Tools skipped:**');
+        for (const { tool, reason } of summary.toolsSkipped) {
+          lines.push(`- ${tool}: ${reason}`);
+        }
+      }
+      if (summary.warnings.length > 0) {
+        lines.push('', `**Warnings (${summary.warnings.length}):**`);
+        for (const w of summary.warnings.slice(0, 10)) {
+          lines.push(`- ${w.filePath}: ${w.reason}`);
+        }
+        if (summary.warnings.length > 10) {
+          lines.push(`- ... and ${summary.warnings.length - 10} more`);
+        }
+      }
+      lines.push('', 'Use `action="get"` to view the results.');
+      return this.textResult(lines.join('\n'));
+    }
+
+    if (action === 'get-file') {
+      const filePath = this.validateString(args.filePath, 'filePath');
+      if (typeof filePath !== 'string') return filePath;
+
+      const records = cg.getComplexityForFile(filePath);
+      if (records.length === 0) {
+        return this.textResult(`No complexity metrics found for "${filePath}". Run \`action="analyze"\` first.`);
+      }
+      const sorted = records.filter(keep).sort((a, b) => b.value - a.value).slice(0, limit);
+      return this.textResult(formatComplexityRecords(sorted, `Complexity: ${filePath}`));
+    }
+
+    // action === 'get'
+    const records = cg.getComplexityMetrics();
+    if (records.length === 0) {
+      return this.textResult('No complexity metrics stored. Run `action="analyze"` first.');
+    }
+    const filtered = records.filter(keep);
+    const sorted = filtered.sort((a, b) => b.value - a.value).slice(0, limit);
+    return this.textResult(formatComplexityRecords(sorted, `Complexity Metrics (top ${sorted.length} of ${filtered.length})`));
+  }
+
   private async handleStatus(args: Record<string, unknown>): Promise<ToolResult> {
     let cg = this.getCodeGraph(args.projectPath as string | undefined);
     // Same trick as withStalenessNotice — when an explicit projectPath

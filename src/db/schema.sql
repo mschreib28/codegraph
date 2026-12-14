@@ -267,3 +267,36 @@ CREATE TABLE IF NOT EXISTS project_metadata (
     value TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+
+-- =============================================================================
+-- Complexity Metrics
+-- =============================================================================
+
+-- Long-format complexity store, written by `codegraph complexity`: one row per
+-- (file, optional symbol, tool, metric), so a new tool or metric needs no
+-- schema change. Keep in lockstep with migration v18.
+CREATE TABLE IF NOT EXISTS complexity_metrics (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_path TEXT NOT NULL,
+    node_id TEXT,                    -- nullable; NULL = file-level metric or unmatched symbol
+    symbol_name TEXT,                -- function name, when the metric is per function
+    start_line INTEGER,              -- where the symbol starts, when applicable
+    language TEXT NOT NULL,
+    tool TEXT NOT NULL,              -- 'native' | 'madge'
+    metric TEXT NOT NULL,            -- 'cyclomatic' | 'maintainability' | 'fan_in' | 'fan_out' | 'is_circular'
+    value REAL NOT NULL,
+    computed_at INTEGER NOT NULL,
+    FOREIGN KEY (node_id) REFERENCES nodes(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_complexity_file ON complexity_metrics(file_path);
+CREATE INDEX IF NOT EXISTS idx_complexity_node ON complexity_metrics(node_id);
+CREATE INDEX IF NOT EXISTS idx_complexity_metric ON complexity_metrics(metric, value);
+CREATE INDEX IF NOT EXISTS idx_complexity_tool ON complexity_metrics(tool);
+-- Dedup key: one row per (file, tool, metric, symbol). COALESCE folds the
+-- nullable symbol_name/start_line so file-level metrics dedup too.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_complexity_unique ON complexity_metrics(
+    file_path, tool, metric,
+    COALESCE(symbol_name, ''),
+    COALESCE(start_line, -1)
+);

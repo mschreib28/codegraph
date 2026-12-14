@@ -45,6 +45,8 @@ import type { ExtractionOrchestrator, IndexProgress, IndexResult, SyncResult } f
 import { detectLanguage, hasGrammarLoadFailure, initGrammars, isFileLevelOnlyLanguage, yieldsSymbols } from './extraction/grammars';
 import type { ReferenceResolver, ResolutionResult } from './resolution';
 import { engine } from './lazy-engine';
+import type { ComplexityMetricRow } from './db/queries';
+import type { AnalyzeOptions as ComplexityAnalyzeOptions, ComplexityRunSummary } from './complexity';
 import { GraphTraverser, GraphQueryManager } from './graph';
 import type { CallSiteRow } from './graph';
 import { findNamedCopybooks, type NamedCopybook } from './graph/cobol-copybooks';
@@ -70,6 +72,15 @@ export * from './types';
 // into dist/ (issue #354).
 export { getDatabasePath, DatabaseConnection } from './db';
 export { QueryBuilder } from './db/queries';
+export type { ComplexityMetricRow } from './db/queries';
+export type {
+  AnalyzeOptions as ComplexityAnalyzeOptions,
+  AnalyzerWarning as ComplexityAnalyzerWarning,
+  ComplexityMetric,
+  ComplexityProgress,
+  ComplexityRunSummary,
+  ComplexityTool,
+} from './complexity';
 export {
   getCodeGraphDir,
   isInitialized,
@@ -3337,6 +3348,58 @@ export class CodeGraph {
    */
   findCircularDependencies(): string[][] {
     return this.graphManager.findCircularDependencies();
+  }
+
+  // ===========================================================================
+  // Complexity
+  // ===========================================================================
+
+  /**
+   * Compute complexity metrics for the indexed files and store them in
+   * `complexity_metrics`: cyclomatic complexity per function for every
+   * tree-sitter language, plus fan-in / fan-out / circular for JS/TS when
+   * madge is installed. Replaces prior metrics for the analyzed scope (the
+   * whole project, or `targetPath` / `language` when given).
+   *
+   * Writes the index, so it takes the same locks as `sync`; throws
+   * LockUnavailableError while another process holds the index.
+   */
+  async analyzeComplexity(options: ComplexityAnalyzeOptions = {}): Promise<ComplexityRunSummary> {
+    if (this.db.readOnly) {
+      throw new Error('Complexity analysis writes the index; open the project without readOnly to run it.');
+    }
+    const { ComplexityAnalyzer } = engine();
+    return this.indexMutex.withLock(async () => {
+      try {
+        this.fileLock.acquire();
+      } catch (err) {
+        throw new LockUnavailableError(
+          `Complexity analysis could not acquire the file lock; retry when the index is available. ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+      try {
+        // Follow a rebuild another process made meanwhile, as sync does.
+        this.reopenReplacedDatabase();
+        return await new ComplexityAnalyzer(this.projectRoot, this.queries).analyze(options);
+      } finally {
+        this.fileLock.release();
+      }
+    });
+  }
+
+  /**
+   * Every stored complexity row (empty until `analyzeComplexity` has run).
+   */
+  getComplexityMetrics(): ComplexityMetricRow[] {
+    return this.queries.getAllComplexityMetrics();
+  }
+
+  /**
+   * Stored complexity rows for one project-relative file, by metric then
+   * highest value first.
+   */
+  getComplexityForFile(filePath: string): ComplexityMetricRow[] {
+    return this.queries.getComplexityForFile(filePath);
   }
 
   /**
