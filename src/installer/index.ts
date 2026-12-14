@@ -230,7 +230,12 @@ export function hasLastingCodegraphOnPath(): boolean {
   const exts = isWin
     ? (process.env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
     : [''];
-  const dirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
+  const dirs = (process.env.PATH ?? '')
+    .split(path.delimiter)
+    // Windows allows quoted PATH entries ("C:\\Program Files\\x"); the
+    // quotes aren't part of the directory name.
+    .map((d) => (isWin ? d.trim().replace(/^"(.*)"$/, '$1') : d))
+    .filter(Boolean);
   for (const dir of dirs) {
     if (/[\\/]_npx([\\/]|$)/.test(dir)) continue;
     for (const ext of exts) {

@@ -416,6 +416,12 @@ describe('Installer — hasLastingCodegraphOnPath', () => {
     expect(hasLastingCodegraphOnPath()).toBe(true);
   });
 
+  it.runIf(process.platform === 'win32')('accepts a quoted Windows PATH entry', () => {
+    const global = binDir('global bin');
+    process.env.PATH = `"${global}"`;
+    expect(hasLastingCodegraphOnPath()).toBe(true);
+  });
+
   it('ignores a copy that exists only in the npx cache', () => {
     const npx = binDir(path.join('.npm', '_npx', 'abc123', 'node_modules', '.bin'));
     process.env.PATH = [npx, path.join(tmp, 'empty')].join(path.delimiter);
